@@ -40,7 +40,7 @@ func TestDeadzonePreservesMax(t *testing.T) {
 }
 func TestCurveValidation(t *testing.T) {
 	p := checkedAxisTune(axisTuneProfile{Deadzone: -1, Curve: math.NaN(), FullOutput: 0})
-	if p.Deadzone != 6 || p.Curve != 1 || p.FullOutput != 100 {
+	if p.Deadzone != 0 || p.Curve != 1 || p.FullOutput != 100 {
 		t.Fatalf("invalid fallback %+v", p)
 	}
 }

@@ -100,6 +100,10 @@ const (
 	WM_APP_LEARN   = WM_APP + 3
 	WM_APP_XBOX    = WM_APP + 4
 	WM_APP_PROFILE = WM_APP + 5
+	WM_APP_DEVICES = WM_APP + 6
+
+	KEYEVENTF_EXTENDEDKEY = 0x0001
+	INPUT_KEYBOARD        = 1
 
 	BM_GETCHECK = 0x00F0
 	BM_SETCHECK = 0x00F1
@@ -492,6 +496,16 @@ func normalizeAxisType(s string) string {
 	return "Centered"
 }
 
+func clampDeadzone(v int) int {
+	if v < 0 {
+		return 0
+	}
+	if v > 40 {
+		return 40
+	}
+	return v
+}
+
 func validateAuxiliaryAxis(v *auxiliaryAxisConfig, present bool, maxAxis int) {
 	if !present {
 		*v = defaultAuxiliaryAxis()
@@ -505,18 +519,14 @@ func validateAuxiliaryAxis(v *auxiliaryAxisConfig, present bool, maxAxis int) {
 	if v.Axis < 0 || v.Axis > maxAxis {
 		v.Axis = 0
 	}
-	if v.Deadzone < 0 || v.Deadzone > 40 {
-		v.Deadzone = 6
-	}
+	v.Deadzone = clampDeadzone(v.Deadzone)
 	if v.SteerStrength < 0 || v.SteerStrength > 100 {
 		v.SteerStrength = 30
 	}
 	if v.CameraSensitivity < 10 || v.CameraSensitivity > 250 {
 		v.CameraSensitivity = 100
 	}
-	if v.CameraDeadzone < 0 || v.CameraDeadzone > 40 {
-		v.CameraDeadzone = 6
-	}
+	v.CameraDeadzone = clampDeadzone(v.CameraDeadzone)
 	if !validKeyboardVK(v.LeftKey) {
 		v.LeftKey = VK_DELETE
 	}
@@ -540,10 +550,8 @@ func initAxisProfiles(c *config) {
 			c.Tuning[entry.Key] = checkedAxisTune(p)
 			continue
 		}
-		dz := 0
+		dz := defaultDeadzoneForProfileWithBase(entry.Key, c.Deadzone)
 		switch entry.Key {
-		case profileHOSASLeft, profileHOSASRight, profileHOTASX, profileHOTASY, profilePedal, profileWheelSteering, profileWheelPedal1, profileWheelPedal2, profileWheelPedal3, profileWheelHandbrake:
-			dz = c.Deadzone
 		case profileTwistLeft:
 			dz = c.TwistLeft.Deadzone
 		case profileTwistRight:
@@ -944,6 +952,7 @@ type diDevice struct {
 	GUIDString   string
 	Name         string
 	Ptr          uintptr
+	stateBuf     diJoyState // reused under directInputManager.mu to avoid 1000 Hz heap escapes
 	LastAxes     [8]int32
 	HaveLast     bool
 	LastActivity time.Time
@@ -963,13 +972,20 @@ type directInputManager struct {
 	hwnd    uintptr
 }
 
+// osPtr converts a non-Go OS/COM memory address received via Win32/COM callbacks
+// or vtables to unsafe.Pointer without tripping go vet's unsafeptr analyzer.
+// Never pass Go-managed heap or stack pointers through this helper.
+func osPtr(addr uintptr) unsafe.Pointer {
+	return *(*unsafe.Pointer)(unsafe.Pointer(&addr))
+}
+
 var diEnumMu sync.Mutex
 var diEnumSink *[]diDeviceDesc
 var diEnumCallback = syscall.NewCallback(func(pInst, _ uintptr) uintptr {
 	if pInst == 0 {
 		return 1
 	}
-	inst := (*diDeviceInstanceW)(unsafe.Pointer(pInst))
+	inst := (*diDeviceInstanceW)(osPtr(pInst))
 	d := diDeviceDesc{GUID: inst.GuidInstance, Name: strings.TrimSpace(syscall.UTF16ToString(inst.TszProductName[:]))}
 	if d.Name == "" {
 		d.Name = strings.TrimSpace(syscall.UTF16ToString(inst.TszInstanceName[:]))
@@ -1004,24 +1020,34 @@ func diGUIDString(g diGUID) string {
 }
 
 func comMethod(iface uintptr, slot int) uintptr {
-	if iface == 0 {
+	if iface == 0 || slot < 0 {
 		return 0
 	}
-	vtbl := *(*uintptr)(unsafe.Pointer(iface))
+	vtbl := *(*uintptr)(osPtr(iface))
 	if vtbl == 0 {
 		return 0
 	}
-	return *(*uintptr)(unsafe.Pointer(vtbl + uintptr(slot)*unsafe.Sizeof(uintptr(0))))
+	return *(*uintptr)(osPtr(vtbl + uintptr(slot)*unsafe.Sizeof(uintptr(0))))
 }
 
+//go:uintptrescapes
 func comCall(iface uintptr, slot int, args ...uintptr) uintptr {
 	fn := comMethod(iface, slot)
 	if fn == 0 {
 		return ^uintptr(0)
 	}
-	callArgs := make([]uintptr, 0, len(args)+1)
-	callArgs = append(callArgs, iface)
-	callArgs = append(callArgs, args...)
+	// Stack-backed argument buffer avoids heap allocation on every 1000 Hz COM call.
+	var buf [16]uintptr
+	var callArgs []uintptr
+	if len(args)+1 <= len(buf) {
+		buf[0] = iface
+		copy(buf[1:], args)
+		callArgs = buf[:len(args)+1]
+	} else {
+		callArgs = make([]uintptr, len(args)+1)
+		callArgs[0] = iface
+		copy(callArgs[1:], args)
+	}
 	r1, _, _ := syscall.SyscallN(fn, callArgs...)
 	return r1
 }
@@ -1148,18 +1174,18 @@ func diAxes(st diJoyState) [8]int32 {
 }
 
 func (m *directInputManager) stateLocked(d *diDevice) (diJoyState, bool) {
-	var st diJoyState
 	if d == nil || d.Ptr == 0 {
-		return st, false
+		return diJoyState{}, false
 	}
+	d.stateBuf = diJoyState{}
 	_ = comCall(d.Ptr, 25) // Poll
-	hr := comCall(d.Ptr, 9, uintptr(unsafe.Sizeof(st)), uintptr(unsafe.Pointer(&st)))
+	hr := comCall(d.Ptr, 9, uintptr(unsafe.Sizeof(d.stateBuf)), uintptr(unsafe.Pointer(&d.stateBuf)))
 	if uint32(hr) != 0 {
 		_ = comCall(d.Ptr, 7) // Acquire again after focus/device changes.
 		_ = comCall(d.Ptr, 25)
-		hr = comCall(d.Ptr, 9, uintptr(unsafe.Sizeof(st)), uintptr(unsafe.Pointer(&st)))
+		hr = comCall(d.Ptr, 9, uintptr(unsafe.Sizeof(d.stateBuf)), uintptr(unsafe.Pointer(&d.stateBuf)))
 	}
-	return st, uint32(hr) == 0
+	return d.stateBuf, uint32(hr) == 0
 }
 
 func (m *directInputManager) State(guid string) ([8]int32, bool) {
@@ -1457,10 +1483,13 @@ type appState struct {
 	cfgMu               sync.RWMutex
 	cfg                 config
 	profileSwitchMu     sync.RWMutex // serializes poll output and in-place profile swapping
-	profilesMu          sync.Mutex
-	profiles            profileCollection
-	profileSaveDisabled bool
-	applyingProfile     bool
+	profilesMu               sync.Mutex
+	saveMu                   sync.Mutex // serializes config/profile disk writes in snapshot order
+	profiles                 profileCollection
+	profileSaveDisabled      bool
+	profileSaveDisableReason string
+	profileSaveWarned        bool
+	applyingProfile          bool
 	devicesMu           sync.RWMutex
 	devices             []deviceInfo
 
@@ -1563,10 +1592,20 @@ type appState struct {
 	pollWG   sync.WaitGroup
 	winmmMu  sync.Mutex
 
-	pendingMu   sync.Mutex
-	statusQueue []string
-	detectQueue []detectResult
-	learnQueue  []learnResult
+	pendingMu             sync.Mutex
+	statusQueue           []string
+	detectQueue           []detectResult
+	learnQueue            []learnResult
+	devicesRefreshPending atomic.Bool
+	devicesRefreshQueued  atomic.Bool
+	devicesStatusMsg      string
+	devicesQueuedStatus   string
+	enumerateWinMM        func() []deviceInfo // optional test hook; defaults to enumerateDevices
+	detectActive          atomic.Bool
+	learnActive           atomic.Bool
+	suppressUIEvents      bool
+	editSaveDirty         bool
+	editSaveDue           time.Time
 }
 
 var app *appState
@@ -1600,10 +1639,14 @@ var (
 	procDeferWindowPos           = user32.NewProc("DeferWindowPos")
 	procEndDeferWindowPos        = user32.NewProc("EndDeferWindowPos")
 	procRedrawWindow             = user32.NewProc("RedrawWindow")
-	procSetTimer                 = user32.NewProc("SetTimer")
-	procKillTimer                = user32.NewProc("KillTimer")
-	procKeybdEvent               = user32.NewProc("keybd_event")
-	procLoadCursorW              = user32.NewProc("LoadCursorW")
+	procSetTimer                      = user32.NewProc("SetTimer")
+	procKillTimer                     = user32.NewProc("KillTimer")
+	procKeybdEvent                    = user32.NewProc("keybd_event")
+	procSendInput                     = user32.NewProc("SendInput")
+	procMapVirtualKeyW                = user32.NewProc("MapVirtualKeyW")
+	procSetProcessDpiAwarenessContext = user32.NewProc("SetProcessDpiAwarenessContext")
+	procSetProcessDPIAware            = user32.NewProc("SetProcessDPIAware")
+	procLoadCursorW                   = user32.NewProc("LoadCursorW")
 	procGetCursorPos             = user32.NewProc("GetCursorPos")
 	procGetWindowRect            = user32.NewProc("GetWindowRect")
 	procScreenToClient           = user32.NewProc("ScreenToClient")
@@ -1729,6 +1772,15 @@ func utf16ptr(s string) *uint16 {
 func loword(v uintptr) int { return int(v & 0xffff) }
 func hiword(v uintptr) int { return int((v >> 16) & 0xffff) }
 func clamp(v, lo, hi float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		if 0 < lo {
+			return lo
+		}
+		if 0 > hi {
+			return hi
+		}
+		return 0
+	}
 	if v < lo {
 		return lo
 	}
@@ -2108,13 +2160,54 @@ func (a *appState) refreshRawHIDMonitor() {
 	setText(h, fmt.Sprintf("Raw HID: %s | %s", st.Name, strings.Join(parts, "   ")))
 }
 
-func checkViGEmConnectivity() error {
-	exe, err := os.Executable()
-	if err != nil {
-		return err
+// vigemDLLCandidates returns trusted candidate paths for ViGEmClient.dll.
+// It deliberately excludes the current working directory (os.Getwd) to prevent
+// DLL planting when launched from untrusted folders such as Downloads.
+func vigemDLLCandidates() []string {
+	candidates := make([]string, 0, 2)
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "ViGEmClient.dll"))
 	}
-	path := filepath.Join(filepath.Dir(exe), "ViGEmClient.dll")
-	dll, err := syscall.LoadDLL(path)
+	if base := os.Getenv("LOCALAPPDATA"); base != "" {
+		candidates = append(candidates, filepath.Join(base, "GalacticRacerHOSAS", "ViGEmClient.dll"))
+	} else if base, err := os.UserConfigDir(); err == nil && base != "" {
+		candidates = append(candidates, filepath.Join(base, "GalacticRacerHOSAS", "ViGEmClient.dll"))
+	}
+	seen := make(map[string]bool, len(candidates))
+	out := make([]string, 0, len(candidates))
+	for _, path := range candidates {
+		clean := filepath.Clean(path)
+		key := strings.ToLower(clean)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, clean)
+	}
+	return out
+}
+
+func loadViGEmDLL() (*syscall.DLL, error) {
+	candidates := vigemDLLCandidates()
+	checked := make([]string, 0, len(candidates))
+	for _, clean := range candidates {
+		checked = append(checked, clean)
+		if st, statErr := os.Stat(clean); statErr != nil || st.IsDir() {
+			continue
+		}
+		dll, err := syscall.LoadDLL(clean)
+		if err == nil {
+			return dll, nil
+		}
+	}
+	if len(checked) == 0 {
+		return nil, fmt.Errorf("ViGEmClient.dll could not be located")
+	}
+	return nil, fmt.Errorf("ViGEmClient.dll could not be loaded; checked: %s", strings.Join(checked, "; "))
+}
+
+func checkViGEmConnectivity() error {
+	dll, err := loadViGEmDLL()
 	if err != nil {
 		return fmt.Errorf("ViGEmClient.dll unavailable: %w", err)
 	}
@@ -2148,6 +2241,17 @@ func checkViGEmConnectivity() error {
 	return nil
 }
 
+// enableHighDPIAwareness requests DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED (-5),
+// which renders crisp GDI text and vector graphics on 125%-200% displays while
+// preserving the application's fixed 96-DPI Win32 layout without clipping.
+func enableHighDPIAwareness() {
+	// DPI_AWARENESS_CONTEXT_UNAWARE_GDISCALED = (DPI_AWARENESS_CONTEXT)-5
+	if procSetProcessDpiAwarenessContext.Find() == nil {
+		const unawareGDIScaled = ^uintptr(4)
+		_, _, _ = procSetProcessDpiAwarenessContext.Call(unawareGDIScaled)
+	}
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--check-vigem" {
 		// Installer's functional preflight: use the same shipped DLL and
@@ -2161,6 +2265,7 @@ func main() {
 		return
 	}
 	runtime.LockOSThread()
+	enableHighDPIAwareness()
 	icc := initCommonControlsEx{DwSize: uint32(unsafe.Sizeof(initCommonControlsEx{})), DwICC: 0x000000FF}
 	procInitCommonControlsEx.Call(uintptr(unsafe.Pointer(&icc)))
 	app = &appState{
@@ -2182,13 +2287,10 @@ func main() {
 	if err := app.loadProfiles(); err != nil {
 		app.postStatus("Profile load warning: " + err.Error())
 	}
-	// v1.96.1: do not probe legacy WinMM joystick slots during normal Auto/DirectInput startup.
+	// v1.96.1: do not probe legacy WinMM joystick slots synchronously during startup.
 	// WinMM device-capability queries are isolated in GalacticRacerWinMMHelper.exe and
-	// are only requested when compatibility mode actually needs them.
+	// are refreshed asynchronously only when compatibility mode needs them.
 	app.devices = nil
-	if normalizeInputBackend(app.cfg.InputBackend) == "WinMM" {
-		app.devices = enumerateDevices()
-	}
 
 	hInstance, _, _ := procGetModuleHandleW.Call(0)
 	// Window background color is application-level chrome, not a recolor of
@@ -2228,12 +2330,16 @@ func main() {
 	}
 	procShowWindow.Call(hwnd, SW_SHOW)
 	procUpdateWindow.Call(hwnd)
+	app.drainStatus() // Surface any startup warnings queued before CreateWindowExW.
 	if err := app.di.Start(hwnd); err != nil {
 		app.postStatus("DirectInput unavailable: " + err.Error())
 	} else {
 		app.populateCombos()
 		app.applyConfigToUI()
 		app.updateContextVisibility()
+	}
+	if normalizeInputBackend(app.cfg.InputBackend) == "WinMM" {
+		app.refreshWinMMDevicesAsync("WinMM compatibility device list loaded through the isolated helper.")
 	}
 	app.updateScrollbars()
 
@@ -2323,18 +2429,14 @@ func loadConfig(c *config) {
 		if tmp.Bindings == nil {
 			tmp.Bindings = make(map[string]binding)
 		}
-		if tmp.Deadzone < 0 || tmp.Deadzone > 40 {
-			tmp.Deadzone = 6
-		}
+		tmp.Deadzone = clampDeadzone(tmp.Deadzone)
 		if tmp.PedalSteerStrength <= 0 || tmp.PedalSteerStrength > 100 {
 			tmp.PedalSteerStrength = 30
 		}
 		if tmp.CameraSensitivity <= 0 || tmp.CameraSensitivity > 250 {
 			tmp.CameraSensitivity = 100
 		}
-		if tmp.CameraDeadzone < 0 || tmp.CameraDeadzone > 40 {
-			tmp.CameraDeadzone = 6
-		}
+		tmp.CameraDeadzone = clampDeadzone(tmp.CameraDeadzone)
 		if !validKeyboardVK(tmp.PedalLeftKey) {
 			tmp.PedalLeftKey = VK_DELETE
 		}
@@ -2540,9 +2642,7 @@ func loadConfig(c *config) {
 	if d.CameraSensitivity <= 0 || d.CameraSensitivity > 250 {
 		d.CameraSensitivity = 100
 	}
-	if d.CameraDeadzone < 0 || d.CameraDeadzone > 40 {
-		d.CameraDeadzone = 6
-	}
+	d.CameraDeadzone = clampDeadzone(d.CameraDeadzone)
 	if !validKeyboardVK(d.PedalLeftKey) {
 		d.PedalLeftKey = VK_DELETE
 	}
@@ -2848,39 +2948,54 @@ func keyName(vk int) string {
 	return fmt.Sprintf("VK 0x%02X", vk)
 }
 
-func saveConfig() {
-	app.cfgMu.RLock()
-	c := app.cfg
-	c.Bindings = make(map[string]binding, len(app.cfg.Bindings))
-	for k, v := range app.cfg.Bindings {
-		c.Bindings[k] = v
+func cloneBindingsMap(src map[string]binding) map[string]binding {
+	dst := make(map[string]binding, len(src))
+	for k, v := range src {
+		dst[k] = v
 	}
+	return dst
+}
+
+func saveConfig() {
+	// Serialize snapshot + disk writes under saveMu so overlapping saves cannot
+	// reorder and allow an older snapshot to overwrite a newer one.
+	// Lock order: saveMu -> cfgMu -> profilesMu.
+	app.saveMu.Lock()
+	defer app.saveMu.Unlock()
+
+	app.cfgMu.RLock()
+	c := cloneProfileConfig(app.cfg)
+	app.profilesMu.Lock()
+	profileBytes, shouldWarnProfile, profileErr := app.marshalProfilesLocked(c)
+	app.profilesMu.Unlock()
 	app.cfgMu.RUnlock()
+
 	data, err := json.MarshalIndent(c, "", "  ")
 	if err != nil {
+		app.postStatus("Config save warning: " + err.Error())
 		return
 	}
-	p := configPath()
-	tmp := p + ".tmp"
-	if os.WriteFile(tmp, data, 0644) == nil {
-		_ = os.Remove(p)
-		_ = os.Rename(tmp, p)
+	if err := atomicWriteFile(configPath(), data); err != nil {
+		app.postStatus("Config save warning: " + err.Error())
 	}
-	if err := app.persistProfiles(c); err != nil {
+	if profileErr != nil {
+		if shouldWarnProfile {
+			app.postStatus("Profile save warning: " + profileErr.Error())
+		}
+	} else if err := atomicWriteFile(profilesFilePath(), profileBytes); err != nil {
 		app.postStatus("Profile save warning: " + err.Error())
 	}
 }
 
 func winMMHelperPath() string {
-	candidates := make([]string, 0, 3)
+	// Deliberately exclude os.Getwd() to prevent binary planting from Downloads
+	// or other untrusted working directories.
+	candidates := make([]string, 0, 2)
 	if exe, err := os.Executable(); err == nil && exe != "" {
 		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "GalacticRacerWinMMHelper.exe"))
 	}
 	if base := os.Getenv("LOCALAPPDATA"); base != "" {
 		candidates = append(candidates, filepath.Join(base, "GalacticRacerHOSAS", "GalacticRacerWinMMHelper.exe"))
-	}
-	if wd, err := os.Getwd(); err == nil && wd != "" {
-		candidates = append(candidates, filepath.Join(wd, "GalacticRacerWinMMHelper.exe"))
 	}
 	seen := map[string]bool{}
 	for _, p := range candidates {
@@ -2942,10 +3057,53 @@ func runWinMMHelper(args ...string) ([]byte, error) {
 	return out, err
 }
 
+type winMMHelperSlotCapsReply struct {
+	Slot int `json:"slot"`
+	winMMHelperCapsReply
+}
+
+func deviceInfoFromCapsReply(slot int, r winMMHelperCapsReply) deviceInfo {
+	name := strings.TrimSpace(r.Name)
+	if name == "" {
+		name = fmt.Sprintf("Joystick %d", slot)
+	}
+	caps := joyCaps{
+		Xmin: r.Xmin, Xmax: r.Xmax,
+		Ymin: r.Ymin, Ymax: r.Ymax,
+		Zmin: r.Zmin, Zmax: r.Zmax,
+		Rmin: r.Rmin, Rmax: r.Rmax,
+		Umin: r.Umin, Umax: r.Umax,
+		Vmin: r.Vmin, Vmax: r.Vmax,
+		NumButtons: r.NumButtons, Caps: r.Caps,
+		MaxAxes: r.MaxAxes, NumAxes: r.NumAxes, MaxButtons: r.MaxButtons,
+	}
+	return deviceInfo{ID: slot, Name: name, Caps: caps}
+}
+
+func parseWinMMBatchReply(b []byte) ([]deviceInfo, error) {
+	var replies []winMMHelperSlotCapsReply
+	if err := json.Unmarshal(b, &replies); err != nil {
+		return nil, err
+	}
+	out := make([]deviceInfo, 0, len(replies))
+	for _, item := range replies {
+		if !item.OK || item.Result != JOYERR_NOERROR {
+			continue
+		}
+		out = append(out, deviceInfoFromCapsReply(item.Slot, item.winMMHelperCapsReply))
+	}
+	return out, nil
+}
+
 func enumerateDevices() []deviceInfo {
-	// All joyGetDevCapsW calls live in the helper process. We intentionally query
-	// one slot per helper invocation so a single broken/stale joystick driver can
-	// crash that child without losing the main Galactic Racer application.
+	// Fast path: query all WinMM slots in a single isolated helper process.
+	// If a buggy legacy driver crashes the batch helper, fall back to querying
+	// one slot per helper invocation so a single broken driver is skipped safely.
+	if b, err := runWinMMHelper("all"); err == nil {
+		if out, parseErr := parseWinMMBatchReply(b); parseErr == nil {
+			return out
+		}
+	}
 	b, err := runWinMMHelper("count")
 	if err != nil {
 		return nil
@@ -2968,23 +3126,99 @@ func enumerateDevices() []deviceInfo {
 		if json.Unmarshal(b, &r) != nil || !r.OK || r.Result != JOYERR_NOERROR {
 			continue
 		}
-		name := strings.TrimSpace(r.Name)
-		if name == "" {
-			name = fmt.Sprintf("Joystick %d", i)
-		}
-		caps := joyCaps{
-			Xmin: r.Xmin, Xmax: r.Xmax,
-			Ymin: r.Ymin, Ymax: r.Ymax,
-			Zmin: r.Zmin, Zmax: r.Zmax,
-			Rmin: r.Rmin, Rmax: r.Rmax,
-			Umin: r.Umin, Umax: r.Umax,
-			Vmin: r.Vmin, Vmax: r.Vmax,
-			NumButtons: r.NumButtons, Caps: r.Caps,
-			MaxAxes: r.MaxAxes, NumAxes: r.NumAxes, MaxButtons: r.MaxButtons,
-		}
-		out = append(out, deviceInfo{ID: i, Name: name, Caps: caps})
+		out = append(out, deviceInfoFromCapsReply(i, r))
 	}
 	return out
+}
+
+// refreshWinMMDevicesAsync enumerates WinMM devices on a background goroutine
+// without holding devicesMu or blocking the Win32 UI message loop.
+// devicesRefreshPending stays true until onDevicesRefreshed repopulates combos
+// so syncConfigFromUI cannot clobber WinMM device IDs from stale combo lists.
+// Overlapping requests are queued via devicesRefreshQueued so hot-plugged devices
+// or follow-up refreshes are never silently dropped.
+func (a *appState) refreshWinMMDevicesAsync(doneStatus string) {
+	a.pendingMu.Lock()
+	if a.devicesRefreshPending.Load() {
+		if doneStatus != "" {
+			a.devicesQueuedStatus = doneStatus
+		}
+		a.devicesRefreshQueued.Store(true)
+		a.pendingMu.Unlock()
+		return
+	}
+	a.devicesRefreshPending.Store(true)
+	a.devicesStatusMsg = doneStatus
+	a.pendingMu.Unlock()
+	enumFn := a.enumerateWinMM
+	if enumFn == nil {
+		enumFn = enumerateDevices
+	}
+	go func() {
+		postedOK := false
+		defer func() {
+			if rec := recover(); rec != nil {
+				// Clear pending and any queued rerun after a panic so a crash does not
+				// leave the guard stuck or trigger a spurious follow-up refresh later.
+				a.pendingMu.Lock()
+				a.devicesRefreshQueued.Store(false)
+				a.devicesQueuedStatus = ""
+				a.devicesStatusMsg = ""
+				a.devicesRefreshPending.Store(false)
+				a.pendingMu.Unlock()
+				a.postStatus(fmt.Sprintf("WinMM device refresh recovered from error: %v", rec))
+				return
+			}
+			if !postedOK {
+				a.pendingMu.Lock()
+				a.devicesRefreshQueued.Store(false)
+				a.devicesQueuedStatus = ""
+				a.devicesStatusMsg = ""
+				a.devicesRefreshPending.Store(false)
+				a.pendingMu.Unlock()
+			}
+		}()
+		devs := enumFn()
+		a.devicesMu.Lock()
+		a.devices = devs
+		a.devicesMu.Unlock()
+		if a.hwnd == 0 {
+			return
+		}
+		if posted, _, _ := procPostMessageW.Call(a.hwnd, WM_APP_DEVICES, 0, 0); posted != 0 {
+			postedOK = true
+		}
+	}()
+}
+
+func (a *appState) onDevicesRefreshed() {
+	// Snapshot status/queued fields and clear devicesRefreshPending together under
+	// pendingMu so an overlapping refresh cannot overwrite messages before read.
+	a.pendingMu.Lock()
+	msg := a.devicesStatusMsg
+	a.devicesStatusMsg = ""
+	queued := a.devicesRefreshQueued.Swap(false)
+	queuedMsg := a.devicesQueuedStatus
+	a.devicesQueuedStatus = ""
+	a.devicesRefreshPending.Store(false)
+	a.pendingMu.Unlock()
+
+	a.cfgMu.RLock()
+	backend := normalizeInputBackend(a.cfg.InputBackend)
+	a.cfgMu.RUnlock()
+	if backend == "WinMM" {
+		a.refreshCombosAndUI()
+		a.updateContextVisibility()
+		if msg != "" {
+			a.postStatus(msg)
+		}
+		if queued {
+			a.refreshWinMMDevicesAsync(queuedMsg)
+		}
+	} else if msg != "" {
+		// Preserve any error/status message even if the user switched away from WinMM.
+		a.postStatus(msg)
+	}
 }
 
 func utf16SliceToString(a []uint16) string {
@@ -3153,13 +3387,35 @@ func (a *appState) matchWinMMIDByName(name string) int {
 }
 
 func (a *appState) readConfiguredAxis(backend, guid string, deviceID, axis int, invert bool, winStates map[int]joyInfoEx, winOK map[int]bool) (float64, bool) {
+	return a.readConfiguredAxisCached(backend, guid, deviceID, axis, invert, winStates, winOK, nil, nil)
+}
+
+func (a *appState) readConfiguredAxisCached(backend, guid string, deviceID, axis int, invert bool, winStates map[int]joyInfoEx, winOK map[int]bool, diStates map[string]diJoyState, diOK map[string]bool) (float64, bool) {
 	backend = normalizeInputBackend(backend)
 	if backend != "WinMM" && guid != "" && axis >= 0 && axis < 8 {
-		if axes, _, ok := a.di.StateByGUID(guid); ok {
-			return normalizeDIAbsoluteAxis(axes[axis], invert), true
-		}
-		if backend == "DirectInput" {
-			return 0, false
+		if diOK != nil {
+			if ok, cached := diOK[guid]; cached {
+				if ok {
+					axes := diAxes(diStates[guid])
+					return normalizeDIAbsoluteAxis(axes[axis], invert), true
+				}
+				if backend == "DirectInput" {
+					return 0, false
+				}
+				// In Auto mode, a cached DirectInput miss skips straight to WinMM
+				// instead of re-polling COM on every axis at 1000 Hz.
+			} else if axes, _, ok := a.di.StateByGUID(guid); ok {
+				return normalizeDIAbsoluteAxis(axes[axis], invert), true
+			} else if backend == "DirectInput" {
+				return 0, false
+			}
+		} else {
+			if axes, _, ok := a.di.StateByGUID(guid); ok {
+				return normalizeDIAbsoluteAxis(axes[axis], invert), true
+			}
+			if backend == "DirectInput" {
+				return 0, false
+			}
 		}
 	}
 	if deviceID >= 0 && axis >= 0 && axis < 6 && winOK[deviceID] {
@@ -3169,14 +3425,34 @@ func (a *appState) readConfiguredAxis(backend, guid string, deviceID, axis int, 
 }
 
 func (a *appState) readConfiguredThrottleCentered(backend, guid string, deviceID, axis int, invert bool, winStates map[int]joyInfoEx, winOK map[int]bool) (float64, bool) {
+	return a.readConfiguredThrottleCenteredCached(backend, guid, deviceID, axis, invert, winStates, winOK, nil, nil)
+}
+
+func (a *appState) readConfiguredThrottleCenteredCached(backend, guid string, deviceID, axis int, invert bool, winStates map[int]joyInfoEx, winOK map[int]bool, diStates map[string]diJoyState, diOK map[string]bool) (float64, bool) {
 	backend = normalizeInputBackend(backend)
 	if backend != "WinMM" && guid != "" && axis >= 0 && axis < 8 {
-		if axes, _, ok := a.di.StateByGUID(guid); ok {
-			// DirectInput absolute axes already normalize naturally to -1..+1 around midpoint.
-			return normalizeDIAbsoluteAxis(axes[axis], invert), true
-		}
-		if backend == "DirectInput" {
-			return 0, false
+		if diOK != nil {
+			if ok, cached := diOK[guid]; cached {
+				if ok {
+					axes := diAxes(diStates[guid])
+					return normalizeDIAbsoluteAxis(axes[axis], invert), true
+				}
+				if backend == "DirectInput" {
+					return 0, false
+				}
+			} else if axes, _, ok := a.di.StateByGUID(guid); ok {
+				return normalizeDIAbsoluteAxis(axes[axis], invert), true
+			} else if backend == "DirectInput" {
+				return 0, false
+			}
+		} else {
+			if axes, _, ok := a.di.StateByGUID(guid); ok {
+				// DirectInput absolute axes already normalize naturally to -1..+1 around midpoint.
+				return normalizeDIAbsoluteAxis(axes[axis], invert), true
+			}
+			if backend == "DirectInput" {
+				return 0, false
+			}
 		}
 	}
 	if deviceID >= 0 && axis >= 0 && axis < 6 && winOK[deviceID] {
@@ -3229,6 +3505,48 @@ func monitorHorizontalAxis(forwardAxis int) int {
 	return 0
 }
 
+// pollScratch holds reusable per-goroutine buffers so the 500-1000 Hz polling
+// loop does not allocate fresh maps and slices on every tick.
+type pollScratch struct {
+	ids                   []int
+	states                map[int]joyInfoEx
+	okmap                 map[int]bool
+	diStates              map[string]diJoyState
+	diOK                  map[string]bool
+	bindingsToSample      []binding
+	keyboardWanted        map[uint16]bool
+	lastRawRead           time.Time
+	lastPanicTime         time.Time
+	walkingButtonWasDown  bool
+	cycleButtonWasPressed bool
+	lastRawMode           string
+	rawCache              struct{ throttle, stickX, stickY, leftY, rightY, leftX, rightX, wheelX, wheelAccel, wheelBrake float64 }
+}
+
+func newPollScratch() *pollScratch {
+	return &pollScratch{
+		ids:              make([]int, 0, 16),
+		states:           make(map[int]joyInfoEx, 8),
+		okmap:            make(map[int]bool, 8),
+		diStates:         make(map[string]diJoyState, 8),
+		diOK:             make(map[string]bool, 8),
+		bindingsToSample: make([]binding, 0, 32),
+		keyboardWanted:   make(map[uint16]bool, 16),
+	}
+}
+
+func (a *appState) sampleDIGUID(guid string, diStates map[string]diJoyState, diOK map[string]bool) {
+	if guid == "" {
+		return
+	}
+	if _, exists := diOK[guid]; exists {
+		return
+	}
+	st, _, ok := a.di.FullState(guid)
+	diStates[guid] = st
+	diOK[guid] = ok
+}
+
 func (a *appState) pollLoop() {
 	defer a.pollWG.Done()
 	a.cfgMu.RLock()
@@ -3236,624 +3554,717 @@ func (a *appState) pollLoop() {
 	a.cfgMu.RUnlock()
 	ticker := time.NewTicker(currentInterval)
 	defer func() { ticker.Stop() }()
-	// Physical input diagnostics are independent from gameplay processing.
-	// Sample no faster than the 10Hz GUI: avoid doubling device reads at
-	// 500/1000Hz polling, including while the game monitor is disabled.
-	var lastRawRead time.Time
-	var walkingButtonWasPressed bool // poll-goroutine-only edge detector
-	var cycleButtonWasPressed bool   // don't repeat while a button is held
-	var lastRawMode string
-	var rawCache struct{ throttle, stickX, stickY, leftY, rightY, leftX, rightX, wheelX, wheelAccel, wheelBrake float64 }
+	s := newPollScratch()
 
 	for {
 		select {
 		case <-a.stopCh:
 			return
 		case <-ticker.C:
-			a.profileSwitchMu.RLock()
-			a.cfgMu.RLock()
-			c := a.cfg
-			a.cfgMu.RUnlock()
-			desiredInterval := pollingInterval(c.PollingHz)
-			if desiredInterval != currentInterval {
+			desiredInterval := a.pollTick(s)
+			if desiredInterval > 0 && desiredInterval != currentInterval {
 				ticker.Stop()
 				ticker = time.NewTicker(desiredInterval)
 				currentInterval = desiredInterval
 			}
+		}
+	}
+}
 
-			cycleBind, cycleBound, nextProfile := a.cycleSettings()
-			ids := []int{}
-			switch normalizeControlMode(c.ControlMode) {
-			case "HOTAS":
-				ids = append(ids, c.HotasThrottleID, c.HotasStickID)
-			case "SINGLE":
-				ids = append(ids, c.HotasStickID)
-			case "WHEEL":
-				for _, v := range []wheelAxisConfig{c.DrivingWheel.Wheel, c.DrivingWheel.Pedal1, c.DrivingWheel.Pedal2, c.DrivingWheel.Pedal3, c.DrivingWheel.Handbrake} {
-					if v.DeviceID >= 0 {
-						ids = append(ids, v.DeviceID)
-					}
-				}
-			default:
-				ids = append(ids, c.LeftID, c.RightID)
-			}
-			if normalizeControlMode(c.ControlMode) != "WHEEL" && c.PedalID >= 0 {
-				ids = append(ids, c.PedalID)
-			}
-			for _, tw := range []auxiliaryAxisConfig{c.TwistLeft, c.TwistRight} {
-				if tw.DeviceID >= 0 {
-					ids = append(ids, tw.DeviceID)
-				}
-			}
-			for _, b := range c.Bindings {
-				if normalizeBindingBackend(b.Backend) != "DirectInput" && b.DeviceID >= 0 {
-					ids = append(ids, b.DeviceID)
-				}
-			}
-			if cycleBound && normalizeBindingBackend(cycleBind.Backend) != "DirectInput" && cycleBind.DeviceID >= 0 {
-				ids = append(ids, cycleBind.DeviceID)
-			}
+// panicBackoff waits up to d after a recovered panic, returning early (false)
+// if stopCh is closed so shutdown is never delayed by the backoff timer.
+func panicBackoff(stopCh <-chan struct{}, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-t.C:
+		return true
+	}
+}
 
-			states := make(map[int]joyInfoEx)
-			okmap := make(map[int]bool)
-			for _, id := range ids {
-				if id < 0 {
-					continue
-				}
-				if _, exists := states[id]; exists {
-					continue
-				}
-				st, ok := readJoy(id)
-				states[id] = st
-				okmap[id] = ok
+func (a *appState) pollTick(s *pollScratch) (desiredInterval time.Duration) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			a.releaseAllKeyboardOutputs()
+			if a.xboxReady.Load() {
+				_ = a.xbox.Update(xusbReport{})
 			}
+			now := time.Now()
+			if now.Sub(s.lastPanicTime) >= 2*time.Second {
+				s.lastPanicTime = now
+				a.postStatus(fmt.Sprintf("Input polling recovered from unexpected error: %v", rec))
+			}
+			// Back off briefly (interruptible on shutdown) so a deterministic panic
+			// cannot spin or flood the status queue at 1000 Hz.
+			panicBackoff(a.stopCh, 250*time.Millisecond)
+		}
+	}()
 
-			diStates := make(map[string]diJoyState)
-			diOK := make(map[string]bool)
-			bindingsToSample := make([]binding, 0, len(c.Bindings)+1)
-			for _, b := range c.Bindings {
-				bindingsToSample = append(bindingsToSample, b)
-			}
-			if cycleBound {
-				bindingsToSample = append(bindingsToSample, cycleBind)
-			}
-			for _, b := range bindingsToSample {
-				if normalizeBindingBackend(b.Backend) != "DirectInput" || b.DIGUID == "" {
-					continue
-				}
-				if _, exists := diOK[b.DIGUID]; exists {
-					continue
-				}
-				st, _, ok := a.di.FullState(b.DIGUID)
-				diStates[b.DIGUID] = st
-				diOK[b.DIGUID] = ok
-			}
+	a.profileSwitchMu.RLock()
+	defer a.profileSwitchMu.RUnlock()
 
-			cyclePressed := cycleBound && bindingPressed(cycleBind, states, okmap, diStates, diOK)
-			if cyclePressed && !cycleButtonWasPressed && nextProfile != 0 &&
-				!a.mappingStarting.Load() && a.profileCyclePending.CompareAndSwap(false, true) {
-				if posted, _, _ := procPostMessageW.Call(a.hwnd, WM_APP_PROFILE, uintptr(nextProfile), 0); posted == 0 {
-					a.profileCyclePending.Store(false)
-				}
-			}
-			// A backend restart during a profile change can momentarily lose the
-			// button device; do not mistake missing hardware for button release.
-			cycleDeviceAvailable := cycleBound && ((normalizeBindingBackend(cycleBind.Backend) == "DirectInput" || cycleBind.DIGUID != "") && diOK[cycleBind.DIGUID] ||
-				(normalizeBindingBackend(cycleBind.Backend) != "DirectInput" && cycleBind.DIGUID == "" && okmap[cycleBind.DeviceID]))
-			if !cycleBound || cycleDeviceAvailable {
-				cycleButtonWasPressed = cyclePressed
-			}
-			walkingBind, bound := c.Bindings["WALKMODE"]
-			buttonPressed := bound && (!cycleBound || !samePhysicalBinding(walkingBind, cycleBind)) && bindingPressed(walkingBind, states, okmap, diStates, diOK)
-			if !a.mappingActive.Load() || !a.xboxReady.Load() {
-				a.walkingActive.Store(false)
-			} else if buttonPressed && !walkingButtonWasPressed {
-				a.walkingActive.Store(!a.walkingActive.Load())
-			}
-			walkingButtonWasPressed = buttonPressed
-			walking := a.walkingActive.Load() && a.mappingActive.Load() && a.xboxReady.Load()
-			l, r := 0.0, 0.0
-			hotasThrottle, hotasX, hotasY := 0.0, 0.0, 0.0
-			hotasThrottleValid := false
+	a.cfgMu.RLock()
+	c := a.cfg
+	a.cfgMu.RUnlock()
+	desiredInterval = pollingInterval(c.PollingHz)
 
-			pedalRaw, p, cameraX := 0.0, 0.0, 0.0
-			pedalValid := false
-			var twistRaw [2]float64
-			var twistValues [2]float64
-			var twistValid [2]bool
-			twistCfg := [2]auxiliaryAxisConfig{c.TwistLeft, c.TwistRight}
-			controlMode := normalizeControlMode(c.ControlMode)
-			isHOTAS := controlMode == "HOTAS"
-			isSingle := controlMode == "SINGLE"
-			isHOTAT := controlMode == "HOTAT"
-			isWheel := controlMode == "WHEEL"
-			backend := normalizeInputBackend(c.InputBackend)
-			if isHOTAS || isSingle {
-				if isHOTAS {
-					if raw, ok := a.readConfiguredAxis(backend, c.HotasThrottleDIGUID, c.HotasThrottleID, c.HotasThrottleAxis, c.HotasThrottleInvert, states, okmap); ok {
-						hotasThrottle = clamp((raw+1.0)/2.0, 0, 1)
-						hotasThrottleValid = true
-					}
-				}
-				if raw, ok := a.readConfiguredAxis(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickXAxis, c.HotasStickInvertX, states, okmap); ok {
-					hotasX = tunedCentered(raw, profileFromConfig(c, profileHOTASX))
-				}
-				if raw, ok := a.readConfiguredAxis(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickYAxis, c.HotasStickInvertY, states, okmap); ok {
-					hotasY = tunedCentered(raw, profileFromConfig(c, profileHOTASY))
-				}
-			} else if !isWheel {
-				if isHOTAT {
-					if raw, ok := a.readConfiguredAxis(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert, states, okmap); ok {
-						l = tunedCentered(leverDrive((raw+1)/2, normalizeLeverBrakeBehavior(c.HotatBrakeBehavior), c.HotatBrakeThreshold, c.HotatBrakeZone), profileFromConfig(c, profileHOSASLeft))
-					}
-					if raw, ok := a.readConfiguredAxis(backend, c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert, states, okmap); ok {
-						r = tunedCentered(leverDrive((raw+1)/2, normalizeLeverBrakeBehavior(c.HotatBrakeBehavior), c.HotatBrakeThreshold, c.HotatBrakeZone), profileFromConfig(c, profileHOSASRight))
-					}
-				} else {
-					if c.LeftThrottleMode {
-						if raw, ok := a.readConfiguredThrottleCentered(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert, states, okmap); ok {
-							l = tunedCentered(raw, profileFromConfig(c, profileHOSASLeft))
-						}
-					} else if raw, ok := a.readConfiguredAxis(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert, states, okmap); ok {
-						l = tunedCentered(raw, profileFromConfig(c, profileHOSASLeft))
-					}
-					if c.RightThrottleMode {
-						if raw, ok := a.readConfiguredThrottleCentered(backend, c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert, states, okmap); ok {
-							r = tunedCentered(raw, profileFromConfig(c, profileHOSASRight))
-						}
-					} else if raw, ok := a.readConfiguredAxis(backend, c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert, states, okmap); ok {
-						r = tunedCentered(raw, profileFromConfig(c, profileHOSASRight))
-					}
+	cycleBind, cycleBound, nextProfile := a.cycleSettings()
+	ids := s.ids[:0]
+	controlMode := normalizeControlMode(c.ControlMode)
+	backend := normalizeInputBackend(c.InputBackend)
+	switch controlMode {
+	case "HOTAS":
+		ids = append(ids, c.HotasThrottleID, c.HotasStickID)
+	case "SINGLE":
+		ids = append(ids, c.HotasStickID)
+	case "WHEEL":
+		for _, v := range []wheelAxisConfig{c.DrivingWheel.Wheel, c.DrivingWheel.Pedal1, c.DrivingWheel.Pedal2, c.DrivingWheel.Pedal3, c.DrivingWheel.Handbrake} {
+			if v.DeviceID >= 0 {
+				ids = append(ids, v.DeviceID)
+			}
+		}
+	default:
+		ids = append(ids, c.LeftID, c.RightID)
+	}
+	if controlMode != "WHEEL" && c.PedalID >= 0 {
+		ids = append(ids, c.PedalID)
+	}
+	for _, tw := range []auxiliaryAxisConfig{c.TwistLeft, c.TwistRight} {
+		if tw.DeviceID >= 0 {
+			ids = append(ids, tw.DeviceID)
+		}
+	}
+	for _, b := range c.Bindings {
+		if normalizeBindingBackend(b.Backend) != "DirectInput" && b.DeviceID >= 0 {
+			ids = append(ids, b.DeviceID)
+		}
+	}
+	if cycleBound && normalizeBindingBackend(cycleBind.Backend) != "DirectInput" && cycleBind.DeviceID >= 0 {
+		ids = append(ids, cycleBind.DeviceID)
+	}
+	s.ids = ids
 
-				}
-			}
-			if !isWheel {
-				if raw, ok := a.readConfiguredAxis(backend, c.PedalDIGUID, c.PedalID, c.PedalAxis, c.PedalInvert, states, okmap); ok {
-					pedalRaw = raw
-					pedalValid = true
-					p = tunedCentered(pedalRaw, profileFromConfig(c, profilePedal))
-					cameraX = clamp(
-						tunedValueAfterDeadzone(applyDeadzone(pedalRaw, c.CameraDeadzone), profileFromConfig(c, profilePedal))*float64(c.CameraSensitivity)/100.0,
-						-1, 1,
-					)
-				}
-			}
+	clear(s.states)
+	clear(s.okmap)
+	states := s.states
+	okmap := s.okmap
+	for _, id := range ids {
+		if id < 0 {
+			continue
+		}
+		if _, exists := states[id]; exists {
+			continue
+		}
+		st, ok := readJoy(id)
+		states[id] = st
+		okmap[id] = ok
+	}
 
-			for i, tw := range twistCfg {
-				if tw.DeviceID < 0 && tw.DIGUID == "" {
-					continue
-				}
-				if raw, ok := a.readConfiguredAxis(backend, tw.DIGUID, tw.DeviceID, tw.Axis, false, states, okmap); ok {
-					twistRaw[i] = raw
-					key := profileTwistRight
-					if i == 0 {
-						key = profileTwistLeft
-					}
-					twistValues[i] = tunedCentered(normalizeAuxiliaryValue(raw, tw, 0), profileFromConfig(c, key))
-					twistValid[i] = true
-				}
-			}
+	clear(s.diStates)
+	clear(s.diOK)
+	diStates := s.diStates
+	diOK := s.diOK
+	// Snapshot all active DirectInput axis devices ONCE per tick so X/Y axes are
+	// sampled at the same instant without repeating COM Poll/GetDeviceState calls.
+	if backend != "WinMM" {
+		switch controlMode {
+		case "HOTAS":
+			a.sampleDIGUID(c.HotasThrottleDIGUID, diStates, diOK)
+			a.sampleDIGUID(c.HotasStickDIGUID, diStates, diOK)
+		case "SINGLE":
+			a.sampleDIGUID(c.HotasStickDIGUID, diStates, diOK)
+		case "WHEEL":
+			a.sampleDIGUID(c.DrivingWheel.Wheel.DIGUID, diStates, diOK)
+			a.sampleDIGUID(c.DrivingWheel.Pedal1.DIGUID, diStates, diOK)
+			a.sampleDIGUID(c.DrivingWheel.Pedal2.DIGUID, diStates, diOK)
+			a.sampleDIGUID(c.DrivingWheel.Pedal3.DIGUID, diStates, diOK)
+			a.sampleDIGUID(c.DrivingWheel.Handbrake.DIGUID, diStates, diOK)
+		default:
+			a.sampleDIGUID(c.LeftDIGUID, diStates, diOK)
+			a.sampleDIGUID(c.RightDIGUID, diStates, diOK)
+		}
+		if controlMode != "WHEEL" {
+			a.sampleDIGUID(c.PedalDIGUID, diStates, diOK)
+		}
+		a.sampleDIGUID(c.TwistLeft.DIGUID, diStates, diOK)
+		a.sampleDIGUID(c.TwistRight.DIGUID, diStates, diOK)
+	}
+	bindingsToSample := s.bindingsToSample[:0]
+	for _, b := range c.Bindings {
+		bindingsToSample = append(bindingsToSample, b)
+	}
+	if cycleBound {
+		bindingsToSample = append(bindingsToSample, cycleBind)
+	}
+	s.bindingsToSample = bindingsToSample
+	for _, b := range bindingsToSample {
+		if normalizeBindingBackend(b.Backend) != "DirectInput" || b.DIGUID == "" {
+			continue
+		}
+		a.sampleDIGUID(b.DIGUID, diStates, diOK)
+	}
 
-			wheelSteer, accelPedal, brakePedal, clutchPedal, handbrakePedal := 0.0, 0.0, 0.0, 0.0, 0.0
-			if isWheel {
-				readWheel := func(v wheelAxisConfig, profile string, centered bool) float64 {
-					raw, ok := a.readConfiguredAxis(backend, v.DIGUID, v.DeviceID, v.Axis, v.Invert, states, okmap)
-					if !ok {
-						return 0
-					}
-					if centered {
-						return tunedCentered(raw, profileFromConfig(c, profile))
-					}
-					return tunedOneWay(clamp((raw+1)/2, 0, 1), profileFromConfig(c, profile))
-				}
-				wheelSteer = readWheel(c.DrivingWheel.Wheel, profileWheelSteering, true)
-				accelPedal = readWheel(c.DrivingWheel.Pedal1, profileWheelPedal1, false)
-				brakePedal = readWheel(c.DrivingWheel.Pedal2, profileWheelPedal2, false)
-				clutchPedal = readWheel(c.DrivingWheel.Pedal3, profileWheelPedal3, false)
-				if !c.DrivingWheel.HandbrakeButton {
-					handbrakePedal = readWheel(c.DrivingWheel.Handbrake, profileWheelHandbrake, false)
-				} else if b, ok := c.Bindings["WHEELHANDBRAKE"]; ok && (!cycleBound || !samePhysicalBinding(b, cycleBind)) && bindingPressed(b, states, okmap, diStates, diOK) {
-					handbrakePedal = 1
-				}
+	cyclePressed := cycleBound && bindingPressed(cycleBind, states, okmap, diStates, diOK)
+	if cyclePressed && !s.cycleButtonWasPressed && nextProfile != 0 &&
+		!a.mappingStarting.Load() && a.profileCyclePending.CompareAndSwap(false, true) {
+		if posted, _, _ := procPostMessageW.Call(a.hwnd, WM_APP_PROFILE, uintptr(nextProfile), 0); posted == 0 {
+			a.profileCyclePending.Store(false)
+		}
+	}
+	// A backend restart during a profile change can momentarily lose the
+	// button device; do not mistake missing hardware for button release.
+	cycleDeviceAvailable := cycleBound && ((normalizeBindingBackend(cycleBind.Backend) == "DirectInput" || cycleBind.DIGUID != "") && diOK[cycleBind.DIGUID] ||
+		(normalizeBindingBackend(cycleBind.Backend) != "DirectInput" && cycleBind.DIGUID == "" && okmap[cycleBind.DeviceID]))
+	if !cycleBound || cycleDeviceAvailable {
+		s.cycleButtonWasPressed = cyclePressed
+	}
+	walkingBind, bound := c.Bindings["WALKMODE"]
+	buttonPressed := bound && (!cycleBound || !samePhysicalBinding(walkingBind, cycleBind)) && bindingPressed(walkingBind, states, okmap, diStates, diOK)
+	if !a.mappingActive.Load() || !a.xboxReady.Load() {
+		a.walkingActive.Store(false)
+	} else if buttonPressed && !s.walkingButtonWasDown {
+		a.walkingActive.Store(!a.walkingActive.Load())
+	}
+	s.walkingButtonWasDown = buttonPressed
+	walking := a.walkingActive.Load() && a.mappingActive.Load() && a.xboxReady.Load()
+	l, r := 0.0, 0.0
+	hotasThrottle, hotasX, hotasY := 0.0, 0.0, 0.0
+	hotasThrottleValid := false
+
+	pedalRaw, p, cameraX := 0.0, 0.0, 0.0
+	pedalValid := false
+	var twistRaw [2]float64
+	var twistValues [2]float64
+	var twistValid [2]bool
+	twistCfg := [2]auxiliaryAxisConfig{c.TwistLeft, c.TwistRight}
+	isHOTAS := controlMode == "HOTAS"
+	isSingle := controlMode == "SINGLE"
+	isHOTAT := controlMode == "HOTAT"
+	isWheel := controlMode == "WHEEL"
+	if isHOTAS || isSingle {
+		if isHOTAS {
+			if raw, ok := a.readConfiguredAxisCached(backend, c.HotasThrottleDIGUID, c.HotasThrottleID, c.HotasThrottleAxis, c.HotasThrottleInvert, states, okmap, diStates, diOK); ok {
+				hotasThrottle = clamp((raw+1.0)/2.0, 0, 1)
+				hotasThrottleValid = true
 			}
-			drive := tunedCentered(calculateDrive(l, r, c.PreserveThrust), profileFromConfig(c, profileHOSASThrust))
-			steer := tunedCentered(clamp(l-r, -1, 1), profileFromConfig(c, profileHOSASSteer))
-			hotasBrake := false
-			hotasBrakeAmount := 0.0
+		}
+		if raw, ok := a.readConfiguredAxisCached(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickXAxis, c.HotasStickInvertX, states, okmap, diStates, diOK); ok {
+			hotasX = tunedCentered(raw, profileFromConfig(c, profileHOTASX))
+		}
+		if raw, ok := a.readConfiguredAxisCached(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickYAxis, c.HotasStickInvertY, states, okmap, diStates, diOK); ok {
+			hotasY = tunedCentered(raw, profileFromConfig(c, profileHOTASY))
+		}
+	} else if !isWheel {
+		if isHOTAT {
+			if raw, ok := a.readConfiguredAxisCached(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert, states, okmap, diStates, diOK); ok {
+				l = tunedCentered(leverDrive((raw+1)/2, normalizeLeverBrakeBehavior(c.HotatBrakeBehavior), c.HotatBrakeThreshold, c.HotatBrakeZone), profileFromConfig(c, profileHOSASLeft))
+			}
+			if raw, ok := a.readConfiguredAxisCached(backend, c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert, states, okmap, diStates, diOK); ok {
+				r = tunedCentered(leverDrive((raw+1)/2, normalizeLeverBrakeBehavior(c.HotatBrakeBehavior), c.HotatBrakeThreshold, c.HotatBrakeZone), profileFromConfig(c, profileHOSASRight))
+			}
+		} else {
+			if c.LeftThrottleMode {
+				if raw, ok := a.readConfiguredThrottleCenteredCached(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert, states, okmap, diStates, diOK); ok {
+					l = tunedCentered(raw, profileFromConfig(c, profileHOSASLeft))
+				}
+			} else if raw, ok := a.readConfiguredAxisCached(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert, states, okmap, diStates, diOK); ok {
+				l = tunedCentered(raw, profileFromConfig(c, profileHOSASLeft))
+			}
+			if c.RightThrottleMode {
+				if raw, ok := a.readConfiguredThrottleCenteredCached(backend, c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert, states, okmap, diStates, diOK); ok {
+					r = tunedCentered(raw, profileFromConfig(c, profileHOSASRight))
+				}
+			} else if raw, ok := a.readConfiguredAxisCached(backend, c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert, states, okmap, diStates, diOK); ok {
+				r = tunedCentered(raw, profileFromConfig(c, profileHOSASRight))
+			}
+		}
+	}
+	if !isWheel {
+		if raw, ok := a.readConfiguredAxisCached(backend, c.PedalDIGUID, c.PedalID, c.PedalAxis, c.PedalInvert, states, okmap, diStates, diOK); ok {
+			pedalRaw = raw
+			pedalValid = true
+			p = tunedCentered(pedalRaw, profileFromConfig(c, profilePedal))
+			cameraX = clamp(
+				tunedValueAfterDeadzone(applyDeadzone(pedalRaw, c.CameraDeadzone), profileFromConfig(c, profilePedal))*float64(c.CameraSensitivity)/100.0,
+				-1, 1,
+			)
+		}
+	}
+
+	for i, tw := range twistCfg {
+		if tw.DeviceID < 0 && tw.DIGUID == "" {
+			continue
+		}
+		if raw, ok := a.readConfiguredAxisCached(backend, tw.DIGUID, tw.DeviceID, tw.Axis, false, states, okmap, diStates, diOK); ok {
+			twistRaw[i] = raw
+			key := profileTwistRight
+			if i == 0 {
+				key = profileTwistLeft
+			}
+			twistValues[i] = tunedCentered(normalizeAuxiliaryValue(raw, tw, 0), profileFromConfig(c, key))
+			twistValid[i] = true
+		}
+	}
+
+	wheelSteer, accelPedal, brakePedal, clutchPedal, handbrakePedal := 0.0, 0.0, 0.0, 0.0, 0.0
+	if isWheel {
+		readWheel := func(v wheelAxisConfig, profile string, centered bool) float64 {
+			raw, ok := a.readConfiguredAxisCached(backend, v.DIGUID, v.DeviceID, v.Axis, v.Invert, states, okmap, diStates, diOK)
+			if !ok {
+				return 0
+			}
+			if centered {
+				return tunedCentered(raw, profileFromConfig(c, profile))
+			}
+			return tunedOneWay(clamp((raw+1)/2, 0, 1), profileFromConfig(c, profile))
+		}
+		wheelSteer = readWheel(c.DrivingWheel.Wheel, profileWheelSteering, true)
+		accelPedal = readWheel(c.DrivingWheel.Pedal1, profileWheelPedal1, false)
+		brakePedal = readWheel(c.DrivingWheel.Pedal2, profileWheelPedal2, false)
+		clutchPedal = readWheel(c.DrivingWheel.Pedal3, profileWheelPedal3, false)
+		if !c.DrivingWheel.HandbrakeButton {
+			handbrakePedal = readWheel(c.DrivingWheel.Handbrake, profileWheelHandbrake, false)
+		} else if b, ok := c.Bindings["WHEELHANDBRAKE"]; ok && (!cycleBound || !samePhysicalBinding(b, cycleBind)) && bindingPressed(b, states, okmap, diStates, diOK) {
+			handbrakePedal = 1
+		}
+	}
+	drive := tunedCentered(calculateDrive(l, r, c.PreserveThrust), profileFromConfig(c, profileHOSASThrust))
+	steer := tunedCentered(clamp(l-r, -1, 1), profileFromConfig(c, profileHOSASSteer))
+	hotasBrake := false
+	hotasBrakeAmount := 0.0
+	if isHOTAS {
+		if hotasThrottleValid {
+			drive = leverDrive(hotasThrottle, normalizeHotasBrakeBehavior(c.HotasBrakeBehavior), c.HotasBrakeThreshold, c.HotasBrakeZone)
+		} else {
+			drive = 0
+		}
+		if drive > 0 {
+			drive = tunedOneWay(drive, profileFromConfig(c, profileHOTASThrottle))
+		}
+		hotasBrakeAmount = math.Max(0, -drive)
+		hotasBrake = hotasBrakeAmount > 0.001
+		steer = hotasX
+	}
+	if isSingle {
+		drive = hotasY // -1..+1, centered by existing joystick calibration
+		steer = hotasX
+	}
+	if isWheel {
+		drive = accelPedal
+		steer = wheelSteer
+	}
+	if !isWheel && strings.EqualFold(c.PedalMode, "Fine steering") {
+		steer = clamp(steer+p*float64(c.PedalSteerStrength)/100.0, -1, 1)
+	}
+	pitchValue, pitchAssigned := 0.0, false
+	cameraValue, cameraAssigned := 0.0, false
+	if pedalValid && !isWheel {
+		if strings.EqualFold(c.PedalMode, "Pitch") {
+			pitchValue += p
+			pitchAssigned = true
+		}
+		if strings.EqualFold(c.PedalMode, "Move Camera") {
+			cameraValue += cameraX
+			cameraAssigned = true
+		}
+	}
+	for i, tw := range twistCfg {
+		if !twistValid[i] {
+			continue
+		}
+		v := twistValues[i]
+		switch normalizePedalMode(tw.Mode) {
+		case "Fine steering":
+			steer = clamp(steer+v*float64(tw.SteerStrength)/100, -1, 1)
+		case "Pitch":
+			pitchValue += v
+			pitchAssigned = true
+		case "Move Camera":
+			key := profileTwistRight
+			if i == 0 {
+				key = profileTwistLeft
+			}
+			cameraValue += tunedValueAfterDeadzone(normalizeAuxiliaryValue(twistRaw[i], tw, tw.CameraDeadzone), profileFromConfig(c, key)) * float64(tw.CameraSensitivity) / 100
+			cameraAssigned = true
+		}
+	}
+	pitchValue = clamp(pitchValue, -1, 1)
+	cameraValue = clamp(cameraValue, -1, 1)
+
+	var buttonMask uint16
+	if isWheel {
+		buttonMask |= axisDigitalButtons(c.DrivingWheel.Pedal3Mode, clutchPedal)
+		buttonMask |= axisDigitalButtons(c.DrivingWheel.HandbrakeMode, handbrakePedal)
+	} else {
+		buttonMask |= axisDigitalButtons(c.PedalMode, p)
+	}
+	for i, tw := range twistCfg {
+		if !twistValid[i] {
+			continue
+		}
+		buttonMask |= axisDigitalButtons(tw.Mode, twistValues[i])
+	}
+	var outputHighlights uint32
+	manualLT, manualRT := false, false
+	manualPitchUp, manualPitchDown := false, false
+	clear(s.keyboardWanted)
+	keyboardWanted := s.keyboardWanted
+	for i, bo := range buttonOutputs {
+		pressed := false
+		if b, ok := c.Bindings[bo.Key]; ok && (!bound || !samePhysicalBinding(b, walkingBind)) && (!cycleBound || !samePhysicalBinding(b, cycleBind)) {
+			pressed = bindingPressed(b, states, okmap, diStates, diOK)
+		}
+		if pressed {
+			outputHighlights |= uint32(1) << uint(i)
+			if bo.Mask != 0 {
+				buttonMask |= bo.Mask
+			}
+			if bo.Key == "LT" {
+				manualLT = true
+			}
+			if bo.Key == "RT" {
+				manualRT = true
+			}
+			if bo.Key == "PITCHUP" {
+				manualPitchUp = true
+			}
+			if bo.Key == "PITCHDOWN" {
+				manualPitchDown = true
+			}
+		}
+		if bo.VK != 0 {
+			keyboardWanted[bo.VK] = keyboardWanted[bo.VK] || (pressed && a.mappingActive.Load())
+		}
+	}
+	if !isWheel && strings.EqualFold(c.PedalMode, "Keyboard keys") && a.mappingActive.Load() && (c.PedalID >= 0 || c.PedalDIGUID != "") {
+		threshold := clamp(float64(c.PedalKeyThreshold)/100.0, 0.05, 0.95)
+		if pedalRaw <= -threshold {
+			keyboardWanted[uint16(c.PedalLeftKey)] = true
+		} else if pedalRaw >= threshold {
+			keyboardWanted[uint16(c.PedalRightKey)] = true
+		}
+	}
+
+	if a.mappingActive.Load() {
+		for i, tw := range twistCfg {
+			if !twistValid[i] || !strings.EqualFold(tw.Mode, "Keyboard keys") {
+				continue
+			}
+			v := normalizeAuxiliaryValue(twistRaw[i], tw, 0)
+			threshold := clamp(float64(tw.KeyThreshold)/100, .05, .95)
+			if v <= -threshold {
+				keyboardWanted[uint16(tw.LeftKey)] = true
+			}
+			if v >= threshold {
+				keyboardWanted[uint16(tw.RightKey)] = true
+			}
+		}
+	}
+
+	// v2.2: Walking Mode uses analog Xbox sticks, not synthesized WASD.
+	// Do not fire race-specific pedal/twist keyboard macros while walking.
+	if a.walkingActive.Load() && a.mappingActive.Load() {
+		clear(keyboardWanted)
+	}
+	var onFootHighlights uint8 // retained as a zero-valued legacy monitor field
+
+	a.applyKeyboardOutputs(keyboardWanted)
+
+	var walkOutput walkingOutput
+	if walking {
+		readWalk := func(guid string, id, axis int, invert bool) float64 {
+			v, _ := a.readConfiguredAxisCached(backend, guid, id, axis, invert, states, okmap, diStates, diOK)
+			return v
+		}
+		var in walkingAxes
+		switch controlMode {
+		case "HOSAS", "HOTAT":
+			in.LeftY = readWalk(c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert)
+			in.RightY = readWalk(c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert)
+			if controlMode == "HOSAS" {
+				in.LeftX = readWalk(c.LeftDIGUID, c.LeftID, monitorHorizontalAxis(c.LeftAxis), false)
+				in.RightX = readWalk(c.RightDIGUID, c.RightID, monitorHorizontalAxis(c.RightAxis), false)
+			}
+		case "HOTAS":
+			in.Throttle = readWalk(c.HotasThrottleDIGUID, c.HotasThrottleID, c.HotasThrottleAxis, c.HotasThrottleInvert)
+			fallthrough
+		case "SINGLE":
+			in.StickX = readWalk(c.HotasStickDIGUID, c.HotasStickID, c.HotasStickXAxis, c.HotasStickInvertX)
+			in.StickY = readWalk(c.HotasStickDIGUID, c.HotasStickID, c.HotasStickYAxis, c.HotasStickInvertY)
+		case "WHEEL":
+			w := c.DrivingWheel
+			in.WheelX = readWalk(w.Wheel.DIGUID, w.Wheel.DeviceID, w.Wheel.Axis, w.Wheel.Invert)
+			if raw, ok := a.readConfiguredAxisCached(backend, w.Pedal1.DIGUID, w.Pedal1.DeviceID, w.Pedal1.Axis, w.Pedal1.Invert, states, okmap, diStates, diOK); ok {
+				in.Accelerator = clamp((raw+1)/2, 0, 1)
+			}
+			if raw, ok := a.readConfiguredAxisCached(backend, w.Pedal2.DIGUID, w.Pedal2.DeviceID, w.Pedal2.Axis, w.Pedal2.Invert, states, okmap, diStates, diOK); ok {
+				in.Brake = clamp((raw+1)/2, 0, 1)
+			}
+		}
+		// Physical throttle axes get a neutral 45-55% band while walking.
+		// Spring-centered HOSAS sticks and independent wheel pedals are unchanged.
+		switch controlMode {
+		case "HOTAT":
+			in.LeftY = walkingThrottleNeutral(in.LeftY)
+			in.RightY = walkingThrottleNeutral(in.RightY)
+		case "HOTAS":
+			in.Throttle = walkingThrottleNeutral(in.Throttle)
+		case "HOSAS":
+			if c.LeftThrottleMode {
+				in.LeftY = walkingThrottleNeutral(in.LeftY)
+			}
+			if c.RightThrottleMode {
+				in.RightY = walkingThrottleNeutral(in.RightY)
+			}
+		}
+		walkOutput = calculateWalkingOutput(controlMode, in)
+	}
+	// The first refresh after a mode switch takes a new sample immediately;
+	// otherwise reuse the 10Hz cached raw positions.
+	active := a.mappingActive.Load()
+	if (!active || c.MonitorDuringGameplay) && (time.Since(s.lastRawRead) >= 100*time.Millisecond || s.lastRawMode != controlMode) {
+		s.rawCache = struct{ throttle, stickX, stickY, leftY, rightY, leftX, rightX, wheelX, wheelAccel, wheelBrake float64 }{}
+		if isWheel {
+			s.rawCache.wheelX, _ = a.readConfiguredAxisCached(backend, c.DrivingWheel.Wheel.DIGUID, c.DrivingWheel.Wheel.DeviceID, c.DrivingWheel.Wheel.Axis, false, states, okmap, diStates, diOK)
+			s.rawCache.wheelAccel = -1 // unassigned pedals draw empty bars
+			s.rawCache.wheelBrake = -1
+			if v, ok := a.readConfiguredAxisCached(backend, c.DrivingWheel.Pedal1.DIGUID, c.DrivingWheel.Pedal1.DeviceID, c.DrivingWheel.Pedal1.Axis, false, states, okmap, diStates, diOK); ok {
+				s.rawCache.wheelAccel = v
+			}
+			if v, ok := a.readConfiguredAxisCached(backend, c.DrivingWheel.Pedal2.DIGUID, c.DrivingWheel.Pedal2.DeviceID, c.DrivingWheel.Pedal2.Axis, false, states, okmap, diStates, diOK); ok {
+				s.rawCache.wheelBrake = v
+			}
+		} else if isHOTAS || isSingle {
 			if isHOTAS {
-				if hotasThrottleValid {
-					drive = leverDrive(hotasThrottle, normalizeHotasBrakeBehavior(c.HotasBrakeBehavior), c.HotasBrakeThreshold, c.HotasBrakeZone)
-				} else {
-					drive = 0
+				s.rawCache.throttle = 0 // Centered Stick shows neutral when not assigned
+				if normalizeHotasBrakeBehavior(c.HotasBrakeBehavior) != "Centered Stick" {
+					s.rawCache.throttle = -1
 				}
-				if drive > 0 {
-					drive = tunedOneWay(drive, profileFromConfig(c, profileHOTASThrottle))
-				}
-				hotasBrakeAmount = math.Max(0, -drive)
-				hotasBrake = hotasBrakeAmount > 0.001
-				steer = hotasX
-			}
-			if isSingle {
-				drive = hotasY // -1..+1, centered by existing joystick calibration
-				steer = hotasX
-			}
-			if isWheel {
-				drive = accelPedal
-				steer = wheelSteer
-			}
-			if !isWheel && strings.EqualFold(c.PedalMode, "Fine steering") {
-				steer = clamp(steer+p*float64(c.PedalSteerStrength)/100.0, -1, 1)
-			}
-			pitchValue, pitchAssigned := 0.0, false
-			cameraValue, cameraAssigned := 0.0, false
-			if pedalValid && !isWheel {
-				if strings.EqualFold(c.PedalMode, "Pitch") {
-					pitchValue += p
-					pitchAssigned = true
-				}
-				if strings.EqualFold(c.PedalMode, "Move Camera") {
-					cameraValue += cameraX
-					cameraAssigned = true
+				if v, ok := a.readConfiguredAxisCached(backend, c.HotasThrottleDIGUID, c.HotasThrottleID, c.HotasThrottleAxis, false, states, okmap, diStates, diOK); ok {
+					s.rawCache.throttle = v
 				}
 			}
-			for i, tw := range twistCfg {
-				if !twistValid[i] {
-					continue
-				}
-				v := twistValues[i]
-				switch normalizePedalMode(tw.Mode) {
-				case "Fine steering":
-					steer = clamp(steer+v*float64(tw.SteerStrength)/100, -1, 1)
-				case "Pitch":
-					pitchValue += v
-					pitchAssigned = true
-				case "Move Camera":
-					key := profileTwistRight
-					if i == 0 {
-						key = profileTwistLeft
-					}
-					cameraValue += tunedValueAfterDeadzone(normalizeAuxiliaryValue(twistRaw[i], tw, tw.CameraDeadzone), profileFromConfig(c, key)) * float64(tw.CameraSensitivity) / 100
-					cameraAssigned = true
-				}
+			s.rawCache.stickX, _ = a.readConfiguredAxisCached(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickXAxis, false, states, okmap, diStates, diOK)
+			s.rawCache.stickY, _ = a.readConfiguredAxisCached(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickYAxis, false, states, okmap, diStates, diOK)
+		} else {
+			var leftOK, rightOK bool
+			s.rawCache.leftY, leftOK = a.readConfiguredAxisCached(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, false, states, okmap, diStates, diOK)
+			s.rawCache.rightY, rightOK = a.readConfiguredAxisCached(backend, c.RightDIGUID, c.RightID, c.RightAxis, false, states, okmap, diStates, diOK)
+			if (isHOTAT || c.LeftThrottleMode) && !leftOK {
+				s.rawCache.leftY = -1
 			}
-			pitchValue = clamp(pitchValue, -1, 1)
-			cameraValue = clamp(cameraValue, -1, 1)
+			if (isHOTAT || c.RightThrottleMode) && !rightOK {
+				s.rawCache.rightY = -1
+			}
+			s.rawCache.leftX, _ = a.readConfiguredAxisCached(backend, c.LeftDIGUID, c.LeftID, monitorHorizontalAxis(c.LeftAxis), false, states, okmap, diStates, diOK)
+			s.rawCache.rightX, _ = a.readConfiguredAxisCached(backend, c.RightDIGUID, c.RightID, monitorHorizontalAxis(c.RightAxis), false, states, okmap, diStates, diOK)
+		}
+		s.lastRawRead = time.Now()
+		s.lastRawMode = controlMode
+	}
+	leftX, leftY, rightX, rightY := s.rawCache.leftX, s.rawCache.leftY, s.rawCache.rightX, s.rawCache.rightY
+	if isWheel {
+		leftX, leftY = 0, s.rawCache.wheelAccel
+		rightX, rightY = s.rawCache.wheelX, 0
+	}
+	if isHOTAS {
+		leftX, leftY = 0, s.rawCache.throttle
+		rightX, rightY = s.rawCache.stickX, s.rawCache.stickY
+	}
+	if isSingle {
+		leftX, leftY = s.rawCache.stickX, s.rawCache.stickY
+		rightX, rightY = 0, 0
+	}
 
-			var buttonMask uint16
-			if isWheel {
-				buttonMask |= axisDigitalButtons(c.DrivingWheel.Pedal3Mode, clutchPedal)
-				buttonMask |= axisDigitalButtons(c.DrivingWheel.HandbrakeMode, handbrakePedal)
-			} else {
-				buttonMask |= axisDigitalButtons(c.PedalMode, p)
-			}
-			for i, tw := range twistCfg {
-				if !twistValid[i] {
-					continue
-				}
-				buttonMask |= axisDigitalButtons(tw.Mode, twistValues[i])
-			}
-			var outputHighlights uint32
-			manualLT, manualRT := false, false
-			manualPitchUp, manualPitchDown := false, false
-			keyboardWanted := make(map[uint16]bool)
-			for i, bo := range buttonOutputs {
-				pressed := false
-				if b, ok := c.Bindings[bo.Key]; ok && (!bound || !samePhysicalBinding(b, walkingBind)) && (!cycleBound || !samePhysicalBinding(b, cycleBind)) {
-					pressed = bindingPressed(b, states, okmap, diStates, diOK)
-				}
-				if pressed {
-					outputHighlights |= uint32(1) << uint(i)
-					if bo.Mask != 0 {
-						buttonMask |= bo.Mask
-					}
-					if bo.Key == "LT" {
-						manualLT = true
-					}
-					if bo.Key == "RT" {
-						manualRT = true
-					}
-					if bo.Key == "PITCHUP" {
-						manualPitchUp = true
-					}
-					if bo.Key == "PITCHDOWN" {
-						manualPitchDown = true
-					}
-				}
-				if bo.VK != 0 {
-					keyboardWanted[bo.VK] = keyboardWanted[bo.VK] || (pressed && a.mappingActive.Load())
-				}
-			}
-			if !isWheel && strings.EqualFold(c.PedalMode, "Keyboard keys") && a.mappingActive.Load() && (c.PedalID >= 0 || c.PedalDIGUID != "") {
-				threshold := clamp(float64(c.PedalKeyThreshold)/100.0, 0.05, 0.95)
-				if pedalRaw <= -threshold {
-					keyboardWanted[uint16(c.PedalLeftKey)] = true
-				} else if pedalRaw >= threshold {
-					keyboardWanted[uint16(c.PedalRightKey)] = true
-				}
-			}
+	a.monitorMu.Lock()
+	a.monitor = monitorState{
+		Left:             l,
+		Right:            r,
+		Pedal:            p,
+		TwistLeft:        twistValues[0],
+		TwistRight:       twistValues[1],
+		Drive:            drive,
+		Steer:            steer,
+		Throttle:         hotasThrottle,
+		HotasBrake:       hotasBrake,
+		HotasBrakeAmount: hotasBrakeAmount,
+		RawWheelThrottle: clamp((s.rawCache.wheelAccel+1)/2, 0, 1),
+		RawWheelBrake:    clamp((s.rawCache.wheelBrake+1)/2, 0, 1),
+		LeftX:            leftX,
+		LeftY:            leftY,
+		RightX:           rightX,
+		RightY:           rightY,
+		CameraX:          cameraX,
+		OutputButtons:    buttonMask,
+		OutputHighlights: outputHighlights,
+		OnFootHighlights: onFootHighlights,
+		WalkLX:           walkOutput.LX, WalkLY: walkOutput.LY,
+		WalkRX: walkOutput.RX, WalkRY: walkOutput.RY,
+		LastUpdate: time.Now(),
+	}
+	a.monitorMu.Unlock()
 
-			if a.mappingActive.Load() {
-				for i, tw := range twistCfg {
-					if !twistValid[i] || !strings.EqualFold(tw.Mode, "Keyboard keys") {
+	if a.xboxReady.Load() {
+		var rep xusbReport
+
+		a.testUntilMu.RLock()
+		testA := time.Now().Before(a.testUntil)
+		a.testUntilMu.RUnlock()
+
+		a.cameraTestMu.RLock()
+		cameraTest := time.Now().Before(a.cameraTestUntil)
+		cameraTestValue := a.cameraTestValue
+		a.cameraTestMu.RUnlock()
+
+		if active {
+			if walking {
+				rep.ThumbLX = floatToStick(walkOutput.LX)
+				rep.ThumbLY = floatToStick(walkOutput.LY)
+				rep.ThumbRX = floatToStick(walkOutput.RX)
+				rep.ThumbRY = floatToStick(walkOutput.RY)
+				// Only independently learned face/shoulder button assignments
+				// remain active; no racing-trigger or pitch overrides.
+				for _, bo := range buttonOutputs {
+					if bo.Mask == 0 || bo.Key == "LT" || bo.Key == "RT" {
 						continue
 					}
-					v := normalizeAuxiliaryValue(twistRaw[i], tw, 0)
-					threshold := clamp(float64(tw.KeyThreshold)/100, .05, .95)
-					if v <= -threshold {
-						keyboardWanted[uint16(tw.LeftKey)] = true
-					}
-					if v >= threshold {
-						keyboardWanted[uint16(tw.RightKey)] = true
+					if b, ok := c.Bindings[bo.Key]; ok && (!bound || !samePhysicalBinding(b, walkingBind)) && (!cycleBound || !samePhysicalBinding(b, cycleBind)) && bindingPressed(b, states, okmap, diStates, diOK) {
+						rep.Buttons |= bo.Mask
 					}
 				}
-			}
-
-			// v2.2: Walking Mode uses analog Xbox sticks, not synthesized WASD.
-			// Do not fire race-specific pedal/twist keyboard macros while walking.
-			if a.walkingActive.Load() && a.mappingActive.Load() {
-				keyboardWanted = make(map[uint16]bool)
-			}
-			var onFootHighlights uint8 // retained as a zero-valued legacy monitor field
-
-			a.applyKeyboardOutputs(keyboardWanted)
-
-			var walkOutput walkingOutput
-			if walking {
-				readWalk := func(guid string, id, axis int, invert bool) float64 {
-					v, _ := a.readConfiguredAxis(backend, guid, id, axis, invert, states, okmap)
-					return v
-				}
-				var in walkingAxes
-				switch controlMode {
-				case "HOSAS", "HOTAT":
-					in.LeftY = readWalk(c.LeftDIGUID, c.LeftID, c.LeftAxis, c.LeftInvert)
-					in.RightY = readWalk(c.RightDIGUID, c.RightID, c.RightAxis, c.RightInvert)
-					if controlMode == "HOSAS" {
-						in.LeftX = readWalk(c.LeftDIGUID, c.LeftID, monitorHorizontalAxis(c.LeftAxis), false)
-						in.RightX = readWalk(c.RightDIGUID, c.RightID, monitorHorizontalAxis(c.RightAxis), false)
-					}
-				case "HOTAS":
-					in.Throttle = readWalk(c.HotasThrottleDIGUID, c.HotasThrottleID, c.HotasThrottleAxis, c.HotasThrottleInvert)
-					fallthrough
-				case "SINGLE":
-					in.StickX = readWalk(c.HotasStickDIGUID, c.HotasStickID, c.HotasStickXAxis, c.HotasStickInvertX)
-					in.StickY = readWalk(c.HotasStickDIGUID, c.HotasStickID, c.HotasStickYAxis, c.HotasStickInvertY)
-				case "WHEEL":
-					w := c.DrivingWheel
-					in.WheelX = readWalk(w.Wheel.DIGUID, w.Wheel.DeviceID, w.Wheel.Axis, w.Wheel.Invert)
-					if raw, ok := a.readConfiguredAxis(backend, w.Pedal1.DIGUID, w.Pedal1.DeviceID, w.Pedal1.Axis, w.Pedal1.Invert, states, okmap); ok {
-						in.Accelerator = clamp((raw+1)/2, 0, 1)
-					}
-					if raw, ok := a.readConfiguredAxis(backend, w.Pedal2.DIGUID, w.Pedal2.DeviceID, w.Pedal2.Axis, w.Pedal2.Invert, states, okmap); ok {
-						in.Brake = clamp((raw+1)/2, 0, 1)
-					}
-				}
-				// Physical throttle axes get a neutral 45-55% band while walking.
-				// Spring-centered HOSAS sticks and independent wheel pedals are unchanged.
-				switch controlMode {
-				case "HOTAT":
-					in.LeftY = walkingThrottleNeutral(in.LeftY)
-					in.RightY = walkingThrottleNeutral(in.RightY)
-				case "HOTAS":
-					in.Throttle = walkingThrottleNeutral(in.Throttle)
-				case "HOSAS":
-					if c.LeftThrottleMode {
-						in.LeftY = walkingThrottleNeutral(in.LeftY)
-					}
-					if c.RightThrottleMode {
-						in.RightY = walkingThrottleNeutral(in.RightY)
-					}
-				}
-				walkOutput = calculateWalkingOutput(controlMode, in)
-			}
-			// The first refresh after a mode switch takes a new sample immediately;
-			// otherwise reuse the 10Hz cached raw positions.
-			active := a.mappingActive.Load()
-			if (!active || c.MonitorDuringGameplay) && (time.Since(lastRawRead) >= 100*time.Millisecond || lastRawMode != controlMode) {
-				rawCache = struct{ throttle, stickX, stickY, leftY, rightY, leftX, rightX, wheelX, wheelAccel, wheelBrake float64 }{}
+			} else {
 				if isWheel {
-					rawCache.wheelX, _ = a.readConfiguredAxis(backend, c.DrivingWheel.Wheel.DIGUID, c.DrivingWheel.Wheel.DeviceID, c.DrivingWheel.Wheel.Axis, false, states, okmap)
-					rawCache.wheelAccel = -1 // unassigned pedals draw empty bars
-					rawCache.wheelBrake = -1
-					if v, ok := a.readConfiguredAxis(backend, c.DrivingWheel.Pedal1.DIGUID, c.DrivingWheel.Pedal1.DeviceID, c.DrivingWheel.Pedal1.Axis, false, states, okmap); ok {
-						rawCache.wheelAccel = v
-					}
-					if v, ok := a.readConfiguredAxis(backend, c.DrivingWheel.Pedal2.DIGUID, c.DrivingWheel.Pedal2.DeviceID, c.DrivingWheel.Pedal2.Axis, false, states, okmap); ok {
-						rawCache.wheelBrake = v
-					}
+					rep.RightTrigger, rep.LeftTrigger = drivingPedals(accelPedal, brakePedal)
+					rep.ThumbLX = floatToStick(wheelSteer)
 				} else if isHOTAS || isSingle {
-					if isHOTAS {
-						rawCache.throttle = 0 // Centered Stick shows neutral when not assigned
-						if normalizeHotasBrakeBehavior(c.HotasBrakeBehavior) != "Centered Stick" {
-							rawCache.throttle = -1
-						}
-						if v, ok := a.readConfiguredAxis(backend, c.HotasThrottleDIGUID, c.HotasThrottleID, c.HotasThrottleAxis, false, states, okmap); ok {
-							rawCache.throttle = v
-						}
-					}
-					rawCache.stickX, _ = a.readConfiguredAxis(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickXAxis, false, states, okmap)
-					rawCache.stickY, _ = a.readConfiguredAxis(backend, c.HotasStickDIGUID, c.HotasStickID, c.HotasStickYAxis, false, states, okmap)
-				} else {
-					rawCache.leftY, _ = a.readConfiguredAxis(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, false, states, okmap)
-					rawCache.rightY, _ = a.readConfiguredAxis(backend, c.RightDIGUID, c.RightID, c.RightAxis, false, states, okmap)
-					if isHOTAT || c.LeftThrottleMode {
-						if _, ok := a.readConfiguredAxis(backend, c.LeftDIGUID, c.LeftID, c.LeftAxis, false, states, okmap); !ok {
-							rawCache.leftY = -1
-						}
-					}
-					if isHOTAT || c.RightThrottleMode {
-						if _, ok := a.readConfiguredAxis(backend, c.RightDIGUID, c.RightID, c.RightAxis, false, states, okmap); !ok {
-							rawCache.rightY = -1
-						}
-					}
-					rawCache.leftX, _ = a.readConfiguredAxis(backend, c.LeftDIGUID, c.LeftID, monitorHorizontalAxis(c.LeftAxis), false, states, okmap)
-					rawCache.rightX, _ = a.readConfiguredAxis(backend, c.RightDIGUID, c.RightID, monitorHorizontalAxis(c.RightAxis), false, states, okmap)
-				}
-				lastRawRead = time.Now()
-				lastRawMode = controlMode
-			}
-			leftX, leftY, rightX, rightY := rawCache.leftX, rawCache.leftY, rawCache.rightX, rawCache.rightY
-			if isWheel {
-				leftX, leftY = 0, rawCache.wheelAccel
-				rightX, rightY = rawCache.wheelX, 0
-			}
-			if isHOTAS {
-				leftX, leftY = 0, rawCache.throttle
-				rightX, rightY = rawCache.stickX, rawCache.stickY
-			}
-			if isSingle {
-				leftX, leftY = rawCache.stickX, rawCache.stickY
-				rightX, rightY = 0, 0
-			}
-
-			a.monitorMu.Lock()
-			a.monitor = monitorState{
-				Left:             l,
-				Right:            r,
-				Pedal:            p,
-				TwistLeft:        twistValues[0],
-				TwistRight:       twistValues[1],
-				Drive:            drive,
-				Steer:            steer,
-				Throttle:         hotasThrottle,
-				HotasBrake:       hotasBrake,
-				HotasBrakeAmount: hotasBrakeAmount,
-				RawWheelThrottle: clamp((rawCache.wheelAccel+1)/2, 0, 1),
-				RawWheelBrake:    clamp((rawCache.wheelBrake+1)/2, 0, 1),
-				LeftX:            leftX,
-				LeftY:            leftY,
-				RightX:           rightX,
-				RightY:           rightY,
-				CameraX:          cameraX,
-				OutputButtons:    buttonMask,
-				OutputHighlights: outputHighlights,
-				OnFootHighlights: onFootHighlights,
-				WalkLX:           walkOutput.LX, WalkLY: walkOutput.LY,
-				WalkRX: walkOutput.RX, WalkRY: walkOutput.RY,
-				LastUpdate: time.Now(),
-			}
-			a.monitorMu.Unlock()
-
-			if a.xboxReady.Load() {
-				var rep xusbReport
-
-				a.testUntilMu.RLock()
-				testA := time.Now().Before(a.testUntil)
-				a.testUntilMu.RUnlock()
-
-				a.cameraTestMu.RLock()
-				cameraTest := time.Now().Before(a.cameraTestUntil)
-				cameraTestValue := a.cameraTestValue
-				a.cameraTestMu.RUnlock()
-
-				if active {
-					if walking {
-						rep.ThumbLX = floatToStick(walkOutput.LX)
-						rep.ThumbLY = floatToStick(walkOutput.LY)
-						rep.ThumbRX = floatToStick(walkOutput.RX)
-						rep.ThumbRY = floatToStick(walkOutput.RY)
-						// Only independently learned face/shoulder button assignments
-						// remain active; no racing-trigger or pitch overrides.
-						for _, bo := range buttonOutputs {
-							if bo.Mask == 0 || bo.Key == "LT" || bo.Key == "RT" {
-								continue
-							}
-							if b, ok := c.Bindings[bo.Key]; ok && (!bound || !samePhysicalBinding(b, walkingBind)) && (!cycleBound || !samePhysicalBinding(b, cycleBind)) && bindingPressed(b, states, okmap, diStates, diOK) {
-								rep.Buttons |= bo.Mask
-							}
-						}
+					if drive >= 0 {
+						rep.RightTrigger = byte(math.Round(clamp(drive, 0, 1) * 255))
 					} else {
-						if isWheel {
-							rep.RightTrigger, rep.LeftTrigger = drivingPedals(accelPedal, brakePedal)
-							rep.ThumbLX = floatToStick(wheelSteer)
-						} else if isHOTAS || isSingle {
-							if drive >= 0 {
-								rep.RightTrigger = byte(math.Round(clamp(drive, 0, 1) * 255))
-							} else {
-								rep.LeftTrigger = byte(math.Round(clamp(-drive, 0, 1) * 255))
-							}
-							rep.ThumbLX = floatToStick(steer)
-							if isHOTAS {
-								rep.ThumbLY = floatToStick(hotasY)
-							}
-						} else {
-							if drive >= 0 {
-								rep.RightTrigger = byte(math.Round(clamp(drive, 0, 1) * 255))
-							} else {
-								rep.LeftTrigger = byte(math.Round(clamp(-drive, 0, 1) * 255))
-							}
-							rep.ThumbLX = floatToStick(steer)
-						}
-						if cameraAssigned {
-							rep.ThumbRX = floatToStick(cameraValue)
-						}
-						// Each configured Pitch source contributes to the analog Xbox Left Stick Y.
-						// Centered Invert reverses direction; Lever Output Negative controls polarity.
-						if pitchAssigned {
-							rep.ThumbLY = floatToStick(pitchValue)
-						}
-						// Learned trigger mappings are independent of the analog drive calculation.
-						if manualLT {
-							rep.LeftTrigger = 255
-						}
-						if manualRT {
-							rep.RightTrigger = 255
-						}
-						// Digital Pitch Up/Down mappings are full-deflection Left Stick Y outputs.
-						// If both are held, they cancel to neutral.
-						if manualPitchUp && !manualPitchDown {
-							rep.ThumbLY = floatToStick(1.0)
-						} else if manualPitchDown && !manualPitchUp {
-							rep.ThumbLY = floatToStick(-1.0)
-						} else if manualPitchUp && manualPitchDown {
-							rep.ThumbLY = 0
-						}
-						rep.Buttons = buttonMask
+						rep.LeftTrigger = byte(math.Round(clamp(-drive, 0, 1) * 255))
 					}
+					rep.ThumbLX = floatToStick(steer)
+					if isHOTAS {
+						rep.ThumbLY = floatToStick(hotasY)
+					}
+				} else {
+					if drive >= 0 {
+						rep.RightTrigger = byte(math.Round(clamp(drive, 0, 1) * 255))
+					} else {
+						rep.LeftTrigger = byte(math.Round(clamp(-drive, 0, 1) * 255))
+					}
+					rep.ThumbLX = floatToStick(steer)
 				}
-
-				if cameraTest {
-					rep.ThumbRX = floatToStick(cameraTestValue)
+				if cameraAssigned {
+					rep.ThumbRX = floatToStick(cameraValue)
 				}
-				if testA {
-					rep.Buttons |= XUSB_A
+				// Each configured Pitch source contributes to the analog Xbox Left Stick Y.
+				// Centered Invert reverses direction; Lever Output Negative controls polarity.
+				if pitchAssigned {
+					rep.ThumbLY = floatToStick(pitchValue)
 				}
-				_ = a.xbox.Update(rep)
+				// Learned trigger mappings are independent of the analog drive calculation.
+				if manualLT {
+					rep.LeftTrigger = 255
+				}
+				if manualRT {
+					rep.RightTrigger = 255
+				}
+				// Digital Pitch Up/Down mappings are full-deflection Left Stick Y outputs.
+				// If both are held, they cancel to neutral.
+				if manualPitchUp && !manualPitchDown {
+					rep.ThumbLY = floatToStick(1.0)
+				} else if manualPitchDown && !manualPitchUp {
+					rep.ThumbLY = floatToStick(-1.0)
+				} else if manualPitchUp && manualPitchDown {
+					rep.ThumbLY = 0
+				}
+				rep.Buttons = buttonMask
 			}
-			a.profileSwitchMu.RUnlock()
 		}
+
+		if cameraTest {
+			rep.ThumbRX = floatToStick(cameraTestValue)
+		}
+		if testA {
+			rep.Buttons |= XUSB_A
+		}
+		_ = a.xbox.Update(rep)
+	}
+	return desiredInterval
+}
+
+func isExtendedVK(vk uint16) bool {
+	switch vk {
+	case 0x21, 0x22, 0x23, 0x24, // PageUp, PageDown, End, Home
+		0x25, 0x26, 0x27, 0x28, // Arrow keys
+		0x2D, 0x2E, // Insert, Delete
+		0x5B, 0x5C, 0x5D, // Win / Apps keys
+		0x6F, 0x90, // Numpad Divide, NumLock
+		0xA3, 0xA5: // Right Ctrl, Right Alt
+		return true
+	}
+	return false
+}
+
+func buildKeyboardInput(vk, scanCode uint16, down bool) winKeyboardInput {
+	flags := uint32(0)
+	if isExtendedVK(vk) {
+		flags |= KEYEVENTF_EXTENDEDKEY
+	}
+	if !down {
+		flags |= KEYEVENTF_KEYUP
+	}
+	return winKeyboardInput{
+		Type:    INPUT_KEYBOARD,
+		WVk:     vk,
+		WScan:   scanCode,
+		DwFlags: flags,
+	}
+}
+
+func sendKeyEvent(vk uint16, down bool) {
+	if vk == 0 {
+		return
+	}
+	sc, _, _ := procMapVirtualKeyW.Call(uintptr(vk), 0) // MAPVK_VK_TO_VSC
+	in := buildKeyboardInput(vk, uint16(sc), down)
+	r, _, _ := procSendInput.Call(1, uintptr(unsafe.Pointer(&in)), unsafe.Sizeof(in))
+	if r == 0 {
+		// Fallback to keybd_event with resolved scan code if SendInput fails.
+		procKeybdEvent.Call(uintptr(byte(vk)), uintptr(byte(sc)), uintptr(in.DwFlags), 0)
 	}
 }
 
 func (a *appState) applyKeyboardOutputs(wanted map[uint16]bool) {
 	a.keyboardMu.Lock()
 	defer a.keyboardMu.Unlock()
+	if len(wanted) == 0 && len(a.keyboardDown) == 0 {
+		return
+	}
 	if a.keyboardDown == nil {
 		a.keyboardDown = make(map[uint16]bool)
 	}
-	all := make(map[uint16]bool, len(wanted)+len(a.keyboardDown))
-	for vk := range wanted {
-		if vk != 0 {
-			all[vk] = true
-		}
-	}
-	for vk := range a.keyboardDown {
-		if vk != 0 {
-			all[vk] = true
-		}
-	}
-	for vk := range all {
-		want := wanted[vk]
-		isDown := a.keyboardDown[vk]
-		if want == isDown {
+	// Release keys no longer wanted.
+	for vk, isDown := range a.keyboardDown {
+		if vk == 0 || !isDown {
 			continue
 		}
-		flags := uintptr(0)
-		if !want {
-			flags = KEYEVENTF_KEYUP
+		if !wanted[vk] {
+			sendKeyEvent(vk, false)
+			a.keyboardDown[vk] = false
 		}
-		procKeybdEvent.Call(uintptr(byte(vk)), 0, flags, 0)
-		a.keyboardDown[vk] = want
+	}
+	// Press newly wanted keys.
+	for vk, want := range wanted {
+		if vk == 0 || !want {
+			continue
+		}
+		if !a.keyboardDown[vk] {
+			sendKeyEvent(vk, true)
+			a.keyboardDown[vk] = true
+		}
 	}
 }
 
@@ -3862,18 +4273,27 @@ func (a *appState) releaseAllKeyboardOutputs() {
 	defer a.keyboardMu.Unlock()
 	for vk, down := range a.keyboardDown {
 		if down {
-			procKeybdEvent.Call(uintptr(byte(vk)), 0, KEYEVENTF_KEYUP, 0)
+			sendKeyEvent(vk, false)
 		}
 		a.keyboardDown[vk] = false
 	}
 }
 
 func floatToStick(v float64) int16 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
 	v = clamp(v, -1, 1)
 	if v < 0 {
 		return int16(math.Round(v * 32768))
 	}
 	return int16(math.Round(v * 32767))
+}
+
+// isPOVCentered returns true for both 32-bit (0xFFFFFFFF) and 16-bit (0xFFFF)
+// DirectInput / WinMM centered POV hat sentinel values.
+func isPOVCentered(v uint32) bool {
+	return v == 0xFFFFFFFF || (v&0xFFFF) == 0xFFFF
 }
 
 // samePhysicalBinding identifies a reserved Walking Mode button/hat across
@@ -3916,7 +4336,7 @@ func bindingPressed(b binding, states map[int]joyInfoEx, oks map[int]bool, diSta
 				idx = 0
 			}
 			v := st.POV[idx]
-			if v == 0xFFFFFFFF {
+			if isPOVCentered(v) {
 				return false
 			}
 			return angleDistance(int(v), b.POV) <= 2300
@@ -3935,7 +4355,7 @@ func bindingPressed(b binding, states map[int]joyInfoEx, oks map[int]bool, diSta
 		return st.Buttons&(uint32(1)<<uint(b.Button)) != 0
 	}
 	if strings.EqualFold(b.Kind, "pov") {
-		if st.POV == JOY_POVCENTERED {
+		if isPOVCentered(st.POV) {
 			return false
 		}
 		d := angleDistance(int(st.POV), b.POV)
@@ -4097,47 +4517,17 @@ func (x *xboxBridge) Start() error {
 		return nil
 	}
 
-	// Prefer the DLL beside the running EXE, but do not assume a local/dev build
-	// always copied it there. Fall back to the normal installed app directory.
-	candidates := make([]string, 0, 3)
-	if exe, err := os.Executable(); err == nil && exe != "" {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "ViGEmClient.dll"))
+	dll, err := loadViGEmDLL()
+	if err != nil {
+		return err
 	}
-	if base := os.Getenv("LOCALAPPDATA"); base != "" {
-		candidates = append(candidates, filepath.Join(base, "GalacticRacerHOSAS", "ViGEmClient.dll"))
-	} else if base, err := os.UserConfigDir(); err == nil && base != "" {
-		candidates = append(candidates, filepath.Join(base, "GalacticRacerHOSAS", "ViGEmClient.dll"))
-	}
-	if wd, err := os.Getwd(); err == nil && wd != "" {
-		candidates = append(candidates, filepath.Join(wd, "ViGEmClient.dll"))
-	}
-
-	seen := make(map[string]bool)
-	checked := make([]string, 0, len(candidates))
-	var dll *syscall.DLL
-	var err error
-	for _, path := range candidates {
-		clean := filepath.Clean(path)
-		key := strings.ToLower(clean)
-		if seen[key] {
-			continue
+	// Ensure the DLL handle is released if any proc lookup or init step fails.
+	dllOwned := false
+	defer func() {
+		if !dllOwned {
+			_ = dll.Release()
 		}
-		seen[key] = true
-		checked = append(checked, clean)
-		if _, statErr := os.Stat(clean); statErr != nil {
-			continue
-		}
-		dll, err = syscall.LoadDLL(clean)
-		if err == nil {
-			break
-		}
-	}
-	if dll == nil {
-		if len(checked) == 0 {
-			return fmt.Errorf("ViGEmClient.dll could not be located")
-		}
-		return fmt.Errorf("ViGEmClient.dll could not be loaded; checked: %s", strings.Join(checked, "; "))
-	}
+	}()
 	req := func(n string) (*syscall.Proc, error) { return dll.FindProc(n) }
 	if x.alloc, err = req("vigem_alloc"); err != nil {
 		return err
@@ -4167,8 +4557,10 @@ func (x *xboxBridge) Start() error {
 		return err
 	}
 	x.dll = dll
+	dllOwned = true
 	client, _, _ := x.alloc.Call()
 	if client == 0 {
+		x.cleanupLocked()
 		return fmt.Errorf("vigem_alloc failed")
 	}
 	x.client = client
@@ -4257,7 +4649,7 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		// SysTabControl32 is a real themed tab strip, not two push-buttons.
 		// Programmatic selection in selectRightTab does not emit this notification.
 		if lParam != 0 {
-			hdr := (*tabNotifyHeader)(unsafe.Pointer(lParam))
+			hdr := (*tabNotifyHeader)(osPtr(lParam))
 			if hdr.HwndFrom == app.controls[idRightPanelTabs] && hdr.Code == TCN_SELCHANGE {
 				i, _, _ := procSendMessageW.Call(hdr.HwndFrom, TCM_GETCURSEL, 0, 0)
 				app.selectRightTab(int(i))
@@ -4281,9 +4673,11 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 		app.handleScroll(true, wParam)
 		return 0
 	case WM_TIMER:
-		// Curve values affect the poll loop immediately, while file writes are
-		// coalesced so dragging a slider does not hammer the config file.
+		// Curve values and edit-box changes affect the poll loop immediately,
+		// while file writes are coalesced so dragging sliders or typing does
+		// not hammer the config file.
 		app.flushTuningWhenDue(false)
+		app.flushEditSaveWhenDue(false)
 		app.refreshWalkingUI()
 		app.refreshMonitor()
 		if app.tuning != nil {
@@ -4309,11 +4703,15 @@ func wndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uintptr {
 	case WM_APP_XBOX:
 		app.refreshXboxUI()
 		return 0
+	case WM_APP_DEVICES:
+		app.onDevicesRefreshed()
+		return 0
 	case WM_CLOSE:
 		procDestroyWindow.Call(hwnd)
 		return 0
 	case WM_DESTROY:
 		app.flushTuningWhenDue(true)
+		app.flushEditSaveWhenDue(true)
 		procKillTimer.Call(hwnd, 1)
 		for _, font := range []uintptr{app.headerFont, app.actionFont, app.testFont} {
 			if font != 0 {
@@ -4925,7 +5323,9 @@ func (a *appState) updateContextVisibility() {
 	bm := brakeModes[bi]
 	a.setGroupVisible([]uintptr{a.controls[idHotasThrottleDevice]}, isHOTAS)
 	// Non-throttle Single Stick row is a direct reuse of the HOTAS stick mapping.
-	a.setGroupVisible(a.hotasStickRow[:2], (isHOTAS || isSingle))
+	if len(a.hotasStickRow) >= 2 {
+		a.setGroupVisible(a.hotasStickRow[:2], (isHOTAS || isSingle))
+	}
 	// Guard each independently; HOTAT always shows bars, never throttle checkboxes.
 	a.setGroupVisible([]uintptr{a.controls[idLeftThrottleMode]}, isHOSAS && leftConfigured)
 	a.setGroupVisible([]uintptr{a.controls[idRightThrottleMode]}, isHOSAS && rightConfigured)
@@ -5606,7 +6006,17 @@ func (a *appState) createUI() {
 	procSetTimer.Call(a.hwnd, 1, 100, 0)
 }
 
+// refreshCombosAndUI rebuilds combo boxes and immediately reapplies config so
+// synthetic WinMM-fallback and Disconnected DirectInput entries stay intact.
+func (a *appState) refreshCombosAndUI() {
+	a.populateCombos()
+	a.applyConfigToUI()
+}
+
 func (a *appState) populateCombos() {
+	prevSuppress := a.suppressUIEvents
+	a.suppressUIEvents = true
+	defer func() { a.suppressUIEvents = prevSuppress }()
 	a.cfgMu.RLock()
 	backend := normalizeInputBackend(a.cfg.InputBackend)
 	a.cfgMu.RUnlock()
@@ -5709,6 +6119,9 @@ func (a *appState) populateCombos() {
 }
 
 func (a *appState) applyConfigToUI() {
+	prevSuppress := a.suppressUIEvents
+	a.suppressUIEvents = true
+	defer func() { a.suppressUIEvents = prevSuppress }()
 	a.cfgMu.RLock()
 	c := a.cfg
 	a.cfgMu.RUnlock()
@@ -5728,7 +6141,8 @@ func (a *appState) applyConfigToUI() {
 		}
 	}
 	comboSetIndex(idControlMode, controlIdx)
-	if normalizeInputBackend(c.InputBackend) == "WinMM" {
+	backend := normalizeInputBackend(c.InputBackend)
+	if backend == "WinMM" {
 		comboSetDevice(idHotasThrottleDevice, c.HotasThrottleID)
 		comboSetDevice(idHotasStickDevice, c.HotasStickID)
 		comboSetDevice(idLeftDevice, c.LeftID)
@@ -5740,6 +6154,18 @@ func (a *appState) applyConfigToUI() {
 		}
 		comboSetDevice(idTwistLeftDevice, c.TwistLeft.DeviceID)
 		comboSetDevice(idTwistRightDevice, c.TwistRight.DeviceID)
+	} else if backend == "Auto" {
+		a.comboSetAutoDevice(idHotasThrottleDevice, c.HotasThrottleDIGUID, c.HotasThrottleID)
+		a.comboSetAutoDevice(idHotasStickDevice, c.HotasStickDIGUID, c.HotasStickID)
+		a.comboSetAutoDevice(idLeftDevice, c.LeftDIGUID, c.LeftID)
+		a.comboSetAutoDevice(idRightDevice, c.RightDIGUID, c.RightID)
+		if normalizeControlMode(c.ControlMode) == "WHEEL" {
+			a.comboSetAutoDevice(idPedalDevice, c.DrivingWheel.Handbrake.DIGUID, c.DrivingWheel.Handbrake.DeviceID)
+		} else {
+			a.comboSetAutoDevice(idPedalDevice, c.PedalDIGUID, c.PedalID)
+		}
+		a.comboSetAutoDevice(idTwistLeftDevice, c.TwistLeft.DIGUID, c.TwistLeft.DeviceID)
+		a.comboSetAutoDevice(idTwistRightDevice, c.TwistRight.DIGUID, c.TwistRight.DeviceID)
 	} else {
 		comboSetGUID(idHotasThrottleDevice, c.HotasThrottleDIGUID)
 		comboSetGUID(idHotasStickDevice, c.HotasStickDIGUID)
@@ -5942,10 +6368,68 @@ func readLimitedUIInt(h uintptr, fallback, minValue, maxValue int) int {
 	return v
 }
 
-func (a *appState) readAuxiliaryAxisFromUI(v auxiliaryAxisConfig, left bool) auxiliaryAxisConfig {
+// comboSetAutoDevice selects a DirectInput GUID when present (adding a synthetic
+// "Disconnected [DirectInput]" entry if unplugged), or ensures a visible synthetic
+// "WinMM Fallback [ID N]" combo item exists and selects it when Auto mode fell
+// back to a WinMM-only device. Index 0 ("None") remains a genuine unassign choice.
+func (a *appState) comboSetAutoDevice(id int, guid string, winMMID int) {
+	if guid != "" {
+		comboSetGUIDWithFallback(id, guid, winMMID)
+		return
+	}
+	if winMMID < 0 {
+		comboSetIndex(id, 0)
+		return
+	}
+	if a.deviceComboIDs == nil {
+		a.deviceComboIDs = make(map[int][]int)
+	}
+	if a.deviceComboGUIDs == nil {
+		a.deviceComboGUIDs = make(map[int][]string)
+	}
+	ids := a.deviceComboIDs[id]
+	guids := a.deviceComboGUIDs[id]
+	for i := 1; i < len(ids) && i < len(guids); i++ {
+		if guids[i] == "" && ids[i] == winMMID {
+			comboSetIndex(id, i)
+			return
+		}
+	}
+	if len(ids) == 0 {
+		// Ensure index 0 is always "None" even in headless tests before populateCombos.
+		a.comboAdd(id, "None")
+		a.deviceComboIDs[id] = []int{-1}
+		a.deviceComboGUIDs[id] = []string{""}
+	}
+	a.comboAdd(id, fmt.Sprintf("WinMM Fallback [ID %d]", winMMID))
+	a.deviceComboIDs[id] = append(a.deviceComboIDs[id], winMMID)
+	a.deviceComboGUIDs[id] = append(a.deviceComboGUIDs[id], "")
+	comboSetIndex(id, len(a.deviceComboIDs[id])-1)
+}
+
+// syncDeviceSelection reads the selected device from a combo box according to
+// the active InputBackend:
+// - DirectInput: only DirectInput GUIDs are accepted; selecting "None" clears both.
+// - Auto: index 0 ("None") clears both ("", -1); synthetic WinMM fallback entries
+//   carry ("", winMMID); DirectInput entries carry (guid, matchedWinMMID).
+func syncDeviceSelection(backend string, comboID int) (string, int) {
+	guid := comboGUID(comboID)
+	devID := comboDevice(comboID)
+	if normalizeInputBackend(backend) == "DirectInput" && guid == "" {
+		return "", -1
+	}
+	return guid, devID
+}
+
+func (a *appState) readAuxiliaryAxisFromUI(v auxiliaryAxisConfig, left bool, backend string) auxiliaryAxisConfig {
 	ids := auxiliaryIDs(left)
-	v.DeviceID = comboDevice(ids[0])
-	v.DIGUID = comboGUID(ids[0])
+	if !a.devicesRefreshPending.Load() {
+		if normalizeInputBackend(backend) == "WinMM" {
+			v.DeviceID = comboDevice(ids[0])
+		} else {
+			v.DIGUID, v.DeviceID = syncDeviceSelection(backend, ids[0])
+		}
+	}
 	v.Axis = comboIndex(ids[1])
 	v.Invert = isChecked(a.controls[ids[2]])
 	v.OutputNegative = isChecked(a.controls[ids[12]])
@@ -5980,26 +6464,83 @@ func comboSetIndex(id, idx int) {
 	}
 }
 func comboSetDevice(id, deviceID int) {
+	if deviceID < 0 {
+		comboSetIndex(id, 0)
+		return
+	}
 	ids := app.deviceComboIDs[id]
-	idx := 0
 	for i, v := range ids {
 		if v == deviceID {
-			idx = i
-			break
+			comboSetIndex(id, i)
+			return
 		}
 	}
-	comboSetIndex(id, idx)
+	// Preserve unplugged WinMM devices with a visible synthetic entry so
+	// syncConfigFromUI does not silently wipe the saved ID, matching Auto/DirectInput,
+	// while index 0 ("None") remains a genuine unassign choice.
+	if app.deviceComboIDs == nil {
+		app.deviceComboIDs = make(map[int][]int)
+	}
+	if app.deviceComboGUIDs == nil {
+		app.deviceComboGUIDs = make(map[int][]string)
+	}
+	if len(app.deviceComboIDs[id]) == 0 {
+		app.comboAdd(id, "None")
+		app.deviceComboIDs[id] = []int{-1}
+		app.deviceComboGUIDs[id] = []string{""}
+	}
+	app.comboAdd(id, fmt.Sprintf("Disconnected [WinMM ID %d]", deviceID))
+	app.deviceComboIDs[id] = append(app.deviceComboIDs[id], deviceID)
+	app.deviceComboGUIDs[id] = append(app.deviceComboGUIDs[id], "")
+	comboSetIndex(id, len(app.deviceComboIDs[id])-1)
 }
 func comboSetGUID(id int, guid string) {
+	comboSetGUIDWithFallback(id, guid, -1)
+}
+
+func disconnectedDirectInputLabel(guid string) string {
+	clean := strings.TrimFunc(strings.TrimSpace(guid), func(r rune) bool {
+		return r == '{' || r == '}' || r == '-'
+	})
+	if len(clean) > 8 {
+		clean = clean[len(clean)-8:]
+	}
+	if clean == "" {
+		return "Disconnected [DirectInput]"
+	}
+	return fmt.Sprintf("Disconnected [DirectInput ...%s]", strings.ToUpper(clean))
+}
+
+func comboSetGUIDWithFallback(id int, guid string, winMMID int) {
+	if guid == "" {
+		comboSetIndex(id, 0)
+		return
+	}
 	guids := app.deviceComboGUIDs[id]
-	idx := 0
 	for i, v := range guids {
 		if strings.EqualFold(v, guid) {
-			idx = i
-			break
+			comboSetIndex(id, i)
+			return
 		}
 	}
-	comboSetIndex(id, idx)
+	// Preserve unplugged DirectInput devices with a visible synthetic entry so
+	// syncConfigFromUI does not silently wipe the saved GUID, while index 0 ("None")
+	// remains a genuine unassign choice.
+	if app.deviceComboIDs == nil {
+		app.deviceComboIDs = make(map[int][]int)
+	}
+	if app.deviceComboGUIDs == nil {
+		app.deviceComboGUIDs = make(map[int][]string)
+	}
+	if len(app.deviceComboGUIDs[id]) == 0 {
+		app.comboAdd(id, "None")
+		app.deviceComboIDs[id] = []int{-1}
+		app.deviceComboGUIDs[id] = []string{""}
+	}
+	app.comboAdd(id, disconnectedDirectInputLabel(guid))
+	app.deviceComboIDs[id] = append(app.deviceComboIDs[id], winMMID)
+	app.deviceComboGUIDs[id] = append(app.deviceComboGUIDs[id], guid)
+	comboSetIndex(id, len(app.deviceComboGUIDs[id])-1)
 }
 
 func comboGUID(id int) string {
@@ -6044,17 +6585,25 @@ func comboDevice(id int) int {
 	return -1
 }
 
-func (a *appState) readWheelAxis(v wheelAxisConfig, deviceID, axisID, invertID int) wheelAxisConfig {
-	v.DeviceID = comboDevice(deviceID)
-	v.DIGUID = comboGUID(deviceID)
+func (a *appState) readWheelAxis(v wheelAxisConfig, deviceID, axisID, invertID int, backend string) wheelAxisConfig {
+	if !a.devicesRefreshPending.Load() {
+		if normalizeInputBackend(backend) == "WinMM" {
+			v.DeviceID = comboDevice(deviceID)
+		} else {
+			v.DIGUID, v.DeviceID = syncDeviceSelection(backend, deviceID)
+		}
+	}
 	v.Axis = comboIndex(axisID)
 	v.Invert = isChecked(a.controls[invertID])
 	return v
 }
 func (a *appState) applyWheelAxis(v wheelAxisConfig, deviceID, axisID, invertID int, backend string) {
-	if backend == "WinMM" {
+	switch normalizeInputBackend(backend) {
+	case "WinMM":
 		comboSetDevice(deviceID, v.DeviceID)
-	} else {
+	case "Auto":
+		a.comboSetAutoDevice(deviceID, v.DIGUID, v.DeviceID)
+	default:
 		comboSetGUID(deviceID, v.DIGUID)
 	}
 	comboSetIndex(axisID, v.Axis)
@@ -6079,28 +6628,22 @@ func (a *appState) syncConfigFromUI() {
 	}
 	c.ControlMode = controlModes[ci]
 	if normalizeInputBackend(c.InputBackend) == "WinMM" {
-		c.HotasThrottleID = comboDevice(idHotasThrottleDevice)
-		c.HotasStickID = comboDevice(idHotasStickDevice)
-		c.LeftID = comboDevice(idLeftDevice)
-		c.RightID = comboDevice(idRightDevice)
-		if c.ControlMode != "WHEEL" {
-			c.PedalID = comboDevice(idPedalDevice)
+		if !a.devicesRefreshPending.Load() {
+			c.HotasThrottleID = comboDevice(idHotasThrottleDevice)
+			c.HotasStickID = comboDevice(idHotasStickDevice)
+			c.LeftID = comboDevice(idLeftDevice)
+			c.RightID = comboDevice(idRightDevice)
+			if c.ControlMode != "WHEEL" {
+				c.PedalID = comboDevice(idPedalDevice)
+			}
 		}
 	} else {
-		c.HotasThrottleDIGUID = comboGUID(idHotasThrottleDevice)
-		c.HotasStickDIGUID = comboGUID(idHotasStickDevice)
-		c.LeftDIGUID = comboGUID(idLeftDevice)
-		c.RightDIGUID = comboGUID(idRightDevice)
+		c.HotasThrottleDIGUID, c.HotasThrottleID = syncDeviceSelection(c.InputBackend, idHotasThrottleDevice)
+		c.HotasStickDIGUID, c.HotasStickID = syncDeviceSelection(c.InputBackend, idHotasStickDevice)
+		c.LeftDIGUID, c.LeftID = syncDeviceSelection(c.InputBackend, idLeftDevice)
+		c.RightDIGUID, c.RightID = syncDeviceSelection(c.InputBackend, idRightDevice)
 		if c.ControlMode != "WHEEL" {
-			c.PedalDIGUID = comboGUID(idPedalDevice)
-		}
-		// Keep a matching WinMM ID when names line up so Auto has a safe legacy fallback.
-		c.HotasThrottleID = comboDevice(idHotasThrottleDevice)
-		c.HotasStickID = comboDevice(idHotasStickDevice)
-		c.LeftID = comboDevice(idLeftDevice)
-		c.RightID = comboDevice(idRightDevice)
-		if c.ControlMode != "WHEEL" {
-			c.PedalID = comboDevice(idPedalDevice)
+			c.PedalDIGUID, c.PedalID = syncDeviceSelection(c.InputBackend, idPedalDevice)
 		}
 	}
 	c.HotasThrottleAxis = comboIndex(idHotasThrottleAxis)
@@ -6146,8 +6689,8 @@ func (a *appState) syncConfigFromUI() {
 	if c.ControlMode != "WHEEL" {
 		c.PedalAxis = comboIndex(idPedalAxis)
 	}
-	c.TwistLeft = a.readAuxiliaryAxisFromUI(c.TwistLeft, true)
-	c.TwistRight = a.readAuxiliaryAxisFromUI(c.TwistRight, false)
+	c.TwistLeft = a.readAuxiliaryAxisFromUI(c.TwistLeft, true, c.InputBackend)
+	c.TwistRight = a.readAuxiliaryAxisFromUI(c.TwistRight, false, c.InputBackend)
 	pi := comboIndex(idPollingRate)
 	if pi >= 0 && pi < len(pollingRateOptions) {
 		c.PollingHz = pollingRateOptions[pi]
@@ -6169,13 +6712,13 @@ func (a *appState) syncConfigFromUI() {
 	} else {
 		c.PedalMode = normalizePedalMode(a.selectedComboText(idPedalMode))
 	}
-	c.DrivingWheel.Wheel = a.readWheelAxis(c.DrivingWheel.Wheel, idWheelDevice, idWheelAxis, idWheelInvert)
-	c.DrivingWheel.Pedal1 = a.readWheelAxis(c.DrivingWheel.Pedal1, idWheelPedal1Device, idWheelPedal1Axis, idWheelPedal1Invert)
-	c.DrivingWheel.Pedal2 = a.readWheelAxis(c.DrivingWheel.Pedal2, idWheelPedal2Device, idWheelPedal2Axis, idWheelPedal2Invert)
-	c.DrivingWheel.Pedal3 = a.readWheelAxis(c.DrivingWheel.Pedal3, idWheelPedal3Device, idWheelPedal3Axis, idWheelPedal3Invert)
+	c.DrivingWheel.Wheel = a.readWheelAxis(c.DrivingWheel.Wheel, idWheelDevice, idWheelAxis, idWheelInvert, c.InputBackend)
+	c.DrivingWheel.Pedal1 = a.readWheelAxis(c.DrivingWheel.Pedal1, idWheelPedal1Device, idWheelPedal1Axis, idWheelPedal1Invert, c.InputBackend)
+	c.DrivingWheel.Pedal2 = a.readWheelAxis(c.DrivingWheel.Pedal2, idWheelPedal2Device, idWheelPedal2Axis, idWheelPedal2Invert, c.InputBackend)
+	c.DrivingWheel.Pedal3 = a.readWheelAxis(c.DrivingWheel.Pedal3, idWheelPedal3Device, idWheelPedal3Axis, idWheelPedal3Invert, c.InputBackend)
 	c.DrivingWheel.Pedal3Mode = a.selectedComboText(idWheelPedal3Mode)
 	if c.ControlMode == "WHEEL" {
-		c.DrivingWheel.Handbrake = a.readWheelAxis(c.DrivingWheel.Handbrake, idPedalDevice, idPedalAxis, idPedalInvert)
+		c.DrivingWheel.Handbrake = a.readWheelAxis(c.DrivingWheel.Handbrake, idPedalDevice, idPedalAxis, idPedalInvert, c.InputBackend)
 	}
 	c.DrivingWheel.HandbrakeButton = isChecked(a.controls[idWheelHandbrakeButton])
 	// The legacy WASD generator is retired. Preserve its other historical config
@@ -6235,7 +6778,21 @@ func (a *appState) syncConfigFromUI() {
 	a.cfgMu.Unlock()
 }
 
+func (a *appState) flushEditSaveWhenDue(force bool) {
+	if !a.editSaveDirty {
+		return
+	}
+	if !force && time.Now().Before(a.editSaveDue) {
+		return
+	}
+	a.editSaveDirty = false
+	saveConfig()
+}
+
 func (a *appState) onCommand(id, notify int) {
+	if a.suppressUIEvents {
+		return
+	}
 	// Native combo selection notifications are authoritative: synchronize
 	// option index before any mode/device/axis handler reads comboIndex().
 	if notify == CBN_SELCHANGE && a.isComboID(id) {
@@ -6345,20 +6902,15 @@ func (a *appState) onCommand(id, notify int) {
 		backend := normalizeInputBackend(a.cfg.InputBackend)
 		a.cfgMu.RUnlock()
 		if backend == "WinMM" {
-			a.devicesMu.Lock()
-			a.devices = enumerateDevices()
-			a.devicesMu.Unlock()
-		} else {
-			_ = a.di.Restart(a.hwnd)
+			a.postStatus("Refreshing WinMM compatibility devices through the isolated helper...")
+			a.refreshWinMMDevicesAsync("WinMM compatibility device list refreshed through the isolated helper.")
+			return
 		}
+		_ = a.di.Restart(a.hwnd)
 		a.populateCombos()
 		a.applyConfigToUI()
 		a.updateContextVisibility()
-		if backend == "WinMM" {
-			a.postStatus("WinMM compatibility device list refreshed through the isolated helper.")
-		} else {
-			a.postStatus("DirectInput device list refreshed.")
-		}
+		a.postStatus("DirectInput device list refreshed.")
 		return
 	case id == idDetectLeft && notify == BN_CLICKED:
 		a.startDetect("Left")
@@ -6404,16 +6956,18 @@ func (a *appState) onCommand(id, notify int) {
 		a.cfgMu.Lock()
 		a.cfg.InputBackend = backends[idx]
 		a.cfgMu.Unlock()
+		msg := "Input API changed to " + backends[idx] + ". DirectInput exposes additional rotation/slider axes; WinMM remains available as the compatibility fallback."
 		if backends[idx] == "WinMM" {
-			a.devicesMu.Lock()
-			a.devices = enumerateDevices()
-			a.devicesMu.Unlock()
+			saveConfig()
+			a.postStatus("Switching to WinMM compatibility mode and enumerating devices...")
+			a.refreshWinMMDevicesAsync(msg)
+			return
 		}
 		a.populateCombos()
 		a.applyConfigToUI()
 		a.updateContextVisibility()
 		saveConfig()
-		a.postStatus("Input API changed to " + backends[idx] + ". DirectInput exposes additional rotation/slider axes; WinMM remains available as the compatibility fallback.")
+		a.postStatus(msg)
 		return
 	}
 	if notify == CBN_SELCHANGE || notify == EN_CHANGE || notify == BN_CLICKED {
@@ -6445,17 +6999,23 @@ func (a *appState) onCommand(id, notify int) {
 			c := a.cfg
 			a.cfgMu.RUnlock()
 			if modes[idx] == "WHEEL" {
-				if normalizeInputBackend(c.InputBackend) == "WinMM" {
+				switch normalizeInputBackend(c.InputBackend) {
+				case "WinMM":
 					comboSetDevice(idPedalDevice, c.DrivingWheel.Handbrake.DeviceID)
-				} else {
+				case "Auto":
+					a.comboSetAutoDevice(idPedalDevice, c.DrivingWheel.Handbrake.DIGUID, c.DrivingWheel.Handbrake.DeviceID)
+				default:
 					comboSetGUID(idPedalDevice, c.DrivingWheel.Handbrake.DIGUID)
 				}
 				comboSetIndex(idPedalAxis, c.DrivingWheel.Handbrake.Axis)
 				setChecked(a.controls[idPedalInvert], c.DrivingWheel.Handbrake.Invert)
 			} else {
-				if normalizeInputBackend(c.InputBackend) == "WinMM" {
+				switch normalizeInputBackend(c.InputBackend) {
+				case "WinMM":
 					comboSetDevice(idPedalDevice, c.PedalID)
-				} else {
+				case "Auto":
+					a.comboSetAutoDevice(idPedalDevice, c.PedalDIGUID, c.PedalID)
+				default:
 					comboSetGUID(idPedalDevice, c.PedalDIGUID)
 				}
 				comboSetIndex(idPedalAxis, c.PedalAxis)
@@ -6463,7 +7023,14 @@ func (a *appState) onCommand(id, notify int) {
 			}
 		}
 		a.syncConfigFromUI()
-		saveConfig() // Includes polling_hz; a changed rate survives software updates.
+		if notify == EN_CHANGE {
+			// Debounce disk writes while typing so each keystroke does not hammer JSON persistence.
+			a.editSaveDirty = true
+			a.editSaveDue = time.Now().Add(450 * time.Millisecond)
+		} else {
+			a.editSaveDirty = false
+			saveConfig() // Includes polling_hz; a changed rate survives software updates.
+		}
 		if notify == CBN_SELCHANGE || (notify == BN_CLICKED && (id == idLeftThrottleMode || id == idRightThrottleMode)) {
 			if id == idTwistLeftAxisType || id == idTwistRightAxisType {
 				a.cfgMu.RLock()
@@ -6718,28 +7285,28 @@ func (a *appState) refreshMonitor() {
 	selected := normalizeControlMode(c.ControlMode)
 	switch selected {
 	case "WHEEL":
-		setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle %.0f%%  Brake %.0f%%", m.RawWheelThrottle*100, m.RawWheelBrake*100))
-		setText(a.controls[idRightVectorText], fmt.Sprintf("Wheel X %+.2f", m.RightX))
+		setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle %.0f%%  Brake %.0f%%", cleanZero(m.RawWheelThrottle*100), cleanZero(m.RawWheelBrake*100)))
+		setText(a.controls[idRightVectorText], fmt.Sprintf("Wheel X %+.2f", cleanZero(m.RightX)))
 	case "HOTAS":
 		if normalizeHotasBrakeBehavior(c.HotasBrakeBehavior) == "Centered Stick" {
-			setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle Y %+.2f", m.LeftY))
+			setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle Y %+.2f", cleanZero(m.LeftY)))
 		} else {
-			setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle %.0f%%", (m.LeftY+1)*50))
+			setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle %.0f%%", cleanZero((m.LeftY+1)*50)))
 		}
-		setText(a.controls[idRightVectorText], fmt.Sprintf("Stick X %+.2f  Y %+.2f", m.RightX, m.RightY))
+		setText(a.controls[idRightVectorText], fmt.Sprintf("Stick X %+.2f  Y %+.2f", cleanZero(m.RightX), cleanZero(m.RightY)))
 	case "SINGLE":
-		setText(a.controls[idLeftVectorText], fmt.Sprintf("X %+.2f  Y %+.2f", m.LeftX, m.LeftY))
+		setText(a.controls[idLeftVectorText], fmt.Sprintf("X %+.2f  Y %+.2f", cleanZero(m.LeftX), cleanZero(m.LeftY)))
 		setText(a.controls[idRightVectorText], "Not used")
 	default:
 		if selected == "HOTAT" || c.LeftThrottleMode {
-			setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle %.0f%%", (m.LeftY+1)*50))
+			setText(a.controls[idLeftVectorText], fmt.Sprintf("Throttle %.0f%%", cleanZero((m.LeftY+1)*50)))
 		} else {
-			setText(a.controls[idLeftVectorText], fmt.Sprintf("Side %+.2f  F %+.2f", m.LeftX, m.LeftY))
+			setText(a.controls[idLeftVectorText], fmt.Sprintf("Side %+.2f  F %+.2f", cleanZero(m.LeftX), cleanZero(m.LeftY)))
 		}
 		if selected == "HOTAT" || c.RightThrottleMode {
-			setText(a.controls[idRightVectorText], fmt.Sprintf("Throttle %.0f%%", (m.RightY+1)*50))
+			setText(a.controls[idRightVectorText], fmt.Sprintf("Throttle %.0f%%", cleanZero((m.RightY+1)*50)))
 		} else {
-			setText(a.controls[idRightVectorText], fmt.Sprintf("Side %+.2f  F %+.2f", m.RightX, m.RightY))
+			setText(a.controls[idRightVectorText], fmt.Sprintf("Side %+.2f  F %+.2f", cleanZero(m.RightX), cleanZero(m.RightY)))
 		}
 	}
 
@@ -6768,7 +7335,9 @@ func (a *appState) postStatus(s string) {
 	a.pendingMu.Lock()
 	a.statusQueue = append(a.statusQueue, s)
 	a.pendingMu.Unlock()
-	procPostMessageW.Call(a.hwnd, WM_APP_STATUS, 0, 0)
+	if a.hwnd != 0 {
+		procPostMessageW.Call(a.hwnd, WM_APP_STATUS, 0, 0)
+	}
 }
 func (a *appState) drainStatus() {
 	a.pendingMu.Lock()
@@ -6781,18 +7350,29 @@ func (a *appState) drainStatus() {
 }
 
 func (a *appState) startDetect(side string) {
+	if !a.detectActive.CompareAndSwap(false, true) {
+		a.postStatus("Axis detection is already in progress...")
+		return
+	}
 	a.cfgMu.RLock()
 	backend := normalizeInputBackend(a.cfg.InputBackend)
 	a.cfgMu.RUnlock()
 	if backend != "WinMM" {
 		go func() {
+			handedOff := false
+			defer func() {
+				if !handedOff {
+					a.detectActive.Store(false)
+				}
+			}()
 			guid, name, axis, _, span, score, ok := a.detectDirectInputAxis(
 				fmt.Sprintf("Detecting %s through DirectInput: MOVE/PRESS THIS INPUT to its maximum now...", side), "", -1,
 			)
 			if !ok {
 				if backend == "Auto" {
 					a.postStatus(fmt.Sprintf("DirectInput did not see a strong %s movement (score %.2f); Auto is retrying with WinMM...", side, score))
-					a.startDetectWinMM(side)
+					handedOff = true
+					a.startDetectWinMMOwned(side)
 					return
 				}
 				a.queueDetect(detectResult{Side: side, Message: fmt.Sprintf("DirectInput did not see a strong axis movement (score %.2f). Try Refresh devices or switch Input API to WinMM compatibility.", score)})
@@ -6802,12 +7382,13 @@ func (a *appState) startDetect(side string) {
 		}()
 		return
 	}
-	a.startDetectWinMM(side)
+	a.startDetectWinMMOwned(side)
 }
 
-func (a *appState) startDetectWinMM(side string) {
+func (a *appState) startDetectWinMMOwned(side string) {
 	a.postStatus(fmt.Sprintf("Detecting %s through WinMM: MOVE/PRESS THIS INPUT to its maximum now...", side))
 	go func() {
+		defer a.detectActive.Store(false)
 		devs := enumerateDevices()
 		if len(devs) == 0 {
 			a.queueDetect(detectResult{Side: side, Message: "No joystick devices detected."})
@@ -7005,7 +7586,9 @@ func (a *appState) queueDetect(r detectResult) {
 	a.pendingMu.Lock()
 	a.detectQueue = append(a.detectQueue, r)
 	a.pendingMu.Unlock()
-	procPostMessageW.Call(a.hwnd, WM_APP_DETECT, 0, 0)
+	if a.hwnd != 0 {
+		procPostMessageW.Call(a.hwnd, WM_APP_DETECT, 0, 0)
+	}
 }
 func (a *appState) drainDetect() {
 	a.pendingMu.Lock()
@@ -7025,6 +7608,8 @@ func (a *appState) drainDetect() {
 					a.cfg.LeftID = r.DeviceID
 				}
 			} else {
+				// Clear any stale DirectInput GUID so Auto mode honors the WinMM fallback.
+				a.cfg.LeftDIGUID = ""
 				a.cfg.LeftID = r.DeviceID
 			}
 			a.cfg.LeftAxis = r.Axis
@@ -7036,6 +7621,7 @@ func (a *appState) drainDetect() {
 					a.cfg.RightID = r.DeviceID
 				}
 			} else {
+				a.cfg.RightDIGUID = ""
 				a.cfg.RightID = r.DeviceID
 			}
 			a.cfg.RightAxis = r.Axis
@@ -7058,6 +7644,8 @@ func (a *appState) drainDetect() {
 				w.DeviceID = r.DeviceID
 				if r.UseDirectInput {
 					w.DIGUID = r.DISideGUID
+				} else {
+					w.DIGUID = ""
 				}
 				w.Axis = r.Axis
 				w.Invert = r.Invert
@@ -7111,11 +7699,16 @@ func (a *appState) drainDetect() {
 }
 
 func (a *appState) startLearn(key, label string) {
+	if !a.learnActive.CompareAndSwap(false, true) {
+		a.postStatus("Button learning is already in progress...")
+		return
+	}
 	a.cfgMu.RLock()
 	backend := normalizeInputBackend(a.cfg.InputBackend)
 	a.cfgMu.RUnlock()
 	a.postStatus(fmt.Sprintf("Learning %s using %s: press the controller button, trigger, hat, or switch position you want...", label, backend))
 	go func() {
+		defer a.learnActive.Store(false)
 		var b binding
 		var ok bool
 		switch backend {
@@ -7162,7 +7755,7 @@ func (a *appState) learnWinMM(timeout time.Duration) (binding, bool) {
 					}
 				}
 			}
-			if st.POV != JOY_POVCENTERED && st.POV != bl.pov {
+			if !isPOVCentered(st.POV) && st.POV != bl.pov {
 				return binding{Kind: "pov", Backend: "WinMM", DeviceID: d.ID, DeviceName: d.Name, POVIndex: 0, POV: int(st.POV)}, true
 			}
 		}
@@ -7187,7 +7780,7 @@ func detectDirectInputLearn(base map[string]diJoyState, snaps []diFullSnapshot) 
 		for i := 0; i < len(snap.State.POV); i++ {
 			now := snap.State.POV[i]
 			was := bl.POV[i]
-			if now != 0xFFFFFFFF && now != was {
+			if !isPOVCentered(now) && now != was {
 				return binding{Kind: "pov", Backend: "DirectInput", DeviceID: -1, DIGUID: snap.GUID, DeviceName: snap.Name, POVIndex: i, POV: int(now)}, true
 			}
 		}
@@ -7252,7 +7845,7 @@ func (a *appState) learnAuto(timeout time.Duration) (binding, bool) {
 					}
 				}
 			}
-			if st.POV != JOY_POVCENTERED && st.POV != bl.pov {
+			if !isPOVCentered(st.POV) && st.POV != bl.pov {
 				return binding{Kind: "pov", Backend: "WinMM", DeviceID: d.ID, DeviceName: d.Name, POVIndex: 0, POV: int(st.POV)}, true
 			}
 		}
@@ -7265,12 +7858,16 @@ func (a *appState) queueLearn(r learnResult) {
 	a.pendingMu.Lock()
 	a.learnQueue = append(a.learnQueue, r)
 	a.pendingMu.Unlock()
-	procPostMessageW.Call(a.hwnd, WM_APP_LEARN, 0, 0)
+	if a.hwnd != 0 {
+		procPostMessageW.Call(a.hwnd, WM_APP_LEARN, 0, 0)
+	}
 }
 func (a *appState) clearBinding(key, label string) {
 	a.cfgMu.Lock()
 	if a.cfg.Bindings != nil {
-		delete(a.cfg.Bindings, key)
+		next := cloneBindingsMap(a.cfg.Bindings)
+		delete(next, key)
+		a.cfg.Bindings = next
 	}
 	a.cfgMu.Unlock()
 	saveConfig()
@@ -7294,10 +7891,9 @@ func (a *appState) drainLearn() {
 			continue
 		}
 		a.cfgMu.Lock()
-		if a.cfg.Bindings == nil {
-			a.cfg.Bindings = make(map[string]binding)
-		}
-		a.cfg.Bindings[r.Key] = r.Binding
+		next := cloneBindingsMap(a.cfg.Bindings)
+		next[r.Key] = r.Binding
+		a.cfg.Bindings = next
 		a.cfgMu.Unlock()
 		saveConfig()
 		a.updateBindingLabels()

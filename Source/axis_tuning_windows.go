@@ -567,19 +567,21 @@ func (p *axisTuningPopup) updateValues() {
 	if oneWay {
 		out = tunedOneWay(val, profile)
 	}
-	setText(p.controls[tuningTestValueID], fmt.Sprintf("%.0f%% -> %.0f%%", val*100, out*100))
+	setText(p.controls[tuningTestValueID], fmt.Sprintf("%.0f%% -> %.0f%%", cleanZero(math.Round(val*100)), cleanZero(math.Round(out*100))))
 	procInvalidateRect.Call(p.hwnd, 0, 0)
 }
 func (p *axisTuningPopup) applyDraft() {
-	if len(p.entries) == 0 {
+	if p == nil || len(p.entries) == 0 {
 		return
 	}
 	p.storeCurrent()
+	key, _, _ := p.entry()
 	app.cfgMu.Lock()
 	updated := app.cfg
 	updated.Tuning = cloneAxisProfiles(app.cfg.Tuning)
 	initAxisProfiles(&updated)
-	for key, value := range p.draft {
+	// Only commit the active edited axis so a stale draft cannot clobber other keys.
+	if value, ok := p.draft[key]; ok {
 		updated.Tuning[key] = checkedAxisTune(value)
 	}
 	app.cfg.Tuning = updated.Tuning
@@ -629,11 +631,7 @@ func (p *axisTuningPopup) command(id, notify int) {
 	case tuningResetID:
 		if notify == BN_CLICKED && len(p.entries) > 0 {
 			key, _, _ := p.entry()
-			dz := 0
-			switch key {
-			case profileHOSASLeft, profileHOSASRight, profileHOTASX, profileHOTASY, profilePedal, profileTwistLeft, profileTwistRight:
-				dz = 6
-			}
+			dz := defaultDeadzoneForProfile(key)
 			p.draft[key] = defaultAxisTune(dz)
 			p.selectProfile(p.selected)
 			p.applyDraft()
@@ -751,11 +749,7 @@ func (p *axisTuningPopup) paintGraph() {
 		return path
 	}
 	if tune.TwoStage {
-		mx := tune.Midpoint
-		if tune.CustomMidpoint {
-			mx = tune.MidpointX
-		}
-		cut := float64(tune.FullOutput) * float64(mx) / 10000
+		cut := twoStageMidpointVisualFraction(tune)
 		draw(curvePoints(0, cut), colorRGB(52, 126, 212), 3)
 		draw(curvePoints(cut, 1), colorRGB(224, 141, 51), 3)
 		markerX := x0 + int(math.Round(float64(x1-x0)*cut))

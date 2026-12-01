@@ -24,7 +24,7 @@ func TestFiveProfileSlotsUIAndPersistenceSource(t *testing.T) {
 		`a.createCombo(925, 137, 185, 140, idInputBackend)`,
 		`a.switchProfile(id - idProfileFirst + 1)`,
 		`a.refreshProfileButtons()`,
-		`app.persistProfiles(c)`,
+		`app.marshalProfilesLocked(c)`,
 	} {
 		if !strings.Contains(s, required) {
 			t.Errorf("profile UI/source integration missing: %s", required)

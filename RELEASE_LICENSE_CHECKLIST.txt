@@ -4,16 +4,16 @@ Galactic Racer HOSAS/HOTAS Bridge
 Practical checklist for publishing GPLv3 releases.
 
 Repository root:
-[ ] LICENSE.txt
+[ ] LICENSE
     Full GNU General Public License version 3 text.
 
 [ ] THIRD_PARTY_NOTICES.txt
     ViGEmClient, ViGEmBus, Go, and any future redistributed dependencies.
 
-[ ] README.md
+[ ] README.txt
     Recommended license section:
     "Galactic Racer HOSAS/HOTAS Bridge is licensed under the GNU General
-    Public License v3.0. See LICENSE.txt. Third-party components retain their
+    Public License v3.0. See LICENSE. Third-party components retain their
     own licenses; see THIRD_PARTY_NOTICES.txt."
 
 For every binary release:
@@ -25,7 +25,7 @@ For every binary release:
 [ ] Keep Build-Local.cmd or other scripts needed to rebuild the program with
     the source release.
 
-[ ] Include LICENSE.txt and THIRD_PARTY_NOTICES.txt in the downloadable ZIP.
+[ ] Include LICENSE and THIRD_PARTY_NOTICES.txt in the downloadable ZIP.
 
 [ ] If ViGEmClient.dll or a ViGEmBus installer/package is included, keep the
     applicable MIT/BSD notices in THIRD_PARTY_NOTICES.txt.
@@ -36,9 +36,9 @@ For every binary release:
 Suggested repository structure:
 
 GalacticRacerHOSAS/
-|-- LICENSE.txt
+|-- LICENSE
 |-- THIRD_PARTY_NOTICES.txt
-|-- README.md
+|-- README.txt
 |-- QUICKSTART.txt
 |-- Install.cmd
 |-- GalacticRacerHOSAS.exe

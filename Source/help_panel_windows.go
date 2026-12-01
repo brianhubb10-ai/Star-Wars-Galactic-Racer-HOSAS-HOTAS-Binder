@@ -60,6 +60,9 @@ func helpPanelWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 		if dc == 0 {
 			return 0
 		}
+		// Register EndPaint first so LIFO defers restore any selected GDI objects
+		// on dc BEFORE EndPaint releases the device context.
+		defer procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		var bounds rect
 		procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&bounds)))
 		right, bottom := bounds.Right, bounds.Bottom
@@ -96,7 +99,6 @@ func helpPanelWndProc(hwnd uintptr, message uint32, wParam, lParam uintptr) uint
 					uintptr(unsafe.Pointer(&textBounds)), DT_LEFT|DT_WORDBREAK|DT_NOPREFIX)
 			}
 		}
-		procEndPaint.Call(hwnd, uintptr(unsafe.Pointer(&ps)))
 		return 0
 	}
 	returnVal, _, _ := procDefWindowProcW.Call(hwnd, uintptr(message), wParam, lParam)

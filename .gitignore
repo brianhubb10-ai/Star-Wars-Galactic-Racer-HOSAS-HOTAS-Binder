@@ -1,0 +1,16 @@
+# Compiled binaries and third-party DLLs (publish via CI release assets, not git)
+*.exe
+*.dll
+*.syso
+
+# Runtime user configs, temporary atomic-write files, and corrupt backups
+hosas_config.json
+hosas_profiles.json
+*.tmp
+*.corrupt
+
+# Editor / OS clutter
+.DS_Store
+Thumbs.db
+*.swp
+*.swo

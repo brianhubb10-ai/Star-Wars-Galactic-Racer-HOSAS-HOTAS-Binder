@@ -5,7 +5,14 @@ switching modes preserves the other mode's assignments and axis tuning.
 
 INSTALL / FIRST RUN
 -------------------
-1. Extract the entire ZIP to a folder. Run Install.cmd (do not run from inside ZIP).
+1. Extract the entire release ZIP to a folder and run Install.cmd (do not run
+   from inside a ZIP). If installing from a git source clone instead of a
+   release archive, run Source\Build-Local.cmd first; Install.cmd automatically
+   detects both compiled executables together in Source\.
+   NOTE: ViGEmClient.dll is not committed to git. Install.cmd uses a verified
+   local ViGEmClient.dll (if present in the install folder, beside Install.ps1,
+   or in Source\) and otherwise downloads the SHA256-verified vgamepad 0.1.0
+   archive from PyPI using Windows tar.exe (network required on first install).
 2. Approve the administrator prompt ONLY if ViGEmBus driver installation is
    needed. The installed application itself runs with normal user privileges.
 3. Look for "ViGEmBus: READY" in the installer output. If the driver is not

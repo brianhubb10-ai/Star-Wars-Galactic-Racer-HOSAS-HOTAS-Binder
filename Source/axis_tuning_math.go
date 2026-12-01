@@ -118,9 +118,39 @@ func defaultAxisTune(dz int) axisTuneProfile {
 		Midpoint: 50, MidpointX: 50, MidpointY: 50}
 }
 
+// defaultDeadzoneForProfileWithBase returns the initial deadzone (%) for a
+// given tuning profile key using base for hardware inputs and 0 for derived outputs.
+func defaultDeadzoneForProfileWithBase(key string, base int) int {
+	switch key {
+	case profileHOSASLeft, profileHOSASRight, profileHOTASX, profileHOTASY,
+		profilePedal, profileTwistLeft, profileTwistRight,
+		profileWheelSteering, profileWheelPedal1, profileWheelPedal2,
+		profileWheelPedal3, profileWheelHandbrake:
+		return base
+	default:
+		return 0
+	}
+}
+
+// defaultDeadzoneForProfile returns the standard initial deadzone (%) for a
+// given tuning profile key, shared by fresh profile initialization and Reset.
+func defaultDeadzoneForProfile(key string) int {
+	return defaultDeadzoneForProfileWithBase(key, 6)
+}
+
+// cleanZero eliminates IEEE-754 negative zero (-0.0) so UI labels never render "-0%".
+func cleanZero(v float64) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) || math.Abs(v) < 0.005 {
+		return 0
+	}
+	return v
+}
+
 func checkedAxisTune(p axisTuneProfile) axisTuneProfile {
-	if p.Deadzone < 0 || p.Deadzone > 40 {
-		p.Deadzone = 6
+	if p.Deadzone < 0 {
+		p.Deadzone = 0
+	} else if p.Deadzone > 40 {
+		p.Deadzone = 40
 	}
 	if math.IsNaN(p.Curve) || math.IsInf(p.Curve, 0) || p.Curve < 0.2 || p.Curve > 3 {
 		p.Curve = 1
@@ -169,19 +199,49 @@ func weightedArc(x, power, weight float64) float64 {
 	return (1-weight)*math.Pow(x, power) + weight*(1-math.Pow(1-x, 1/power))
 }
 func weightedArcDerivative(x, power, weight float64) float64 {
+	if math.IsNaN(x) || math.IsNaN(power) || power <= 0 {
+		return 1
+	}
 	weight = math.Max(0, math.Min(1, weight))
-	return (1-weight)*power*math.Pow(x, power-1) + weight/power*math.Pow(1-x, 1/power-1)
+	// Avoid 0^(negative) singularities at exact endpoints.
+	const eps = 1e-9
+	x = math.Max(eps, math.Min(1-eps, x))
+	d := (1-weight)*power*math.Pow(x, power-1) + weight/power*math.Pow(1-x, 1/power-1)
+	if math.IsNaN(d) || math.IsInf(d, 0) {
+		return 0
+	}
+	return d
 }
 func curveHermite(x, x0, y0, x1, y1, d0, d1 float64) float64 {
+	if x1 == x0 {
+		return y0
+	}
 	u := (x - x0) / (x1 - x0)
 	u2, u3 := u*u, u*u*u
 	return (2*u3-3*u2+1)*y0 + (u3-2*u2+u)*(x1-x0)*d0 + (-2*u3+3*u2)*y1 + (u3-u2)*(x1-x0)*d1
+}
+
+// twoStageMidpointVisualFraction returns the raw physical travel fraction (0..1)
+// at which a two-stage curve reaches its midpoint, accounting for both Deadzone
+// and FullOutput scaling so graph markers align with actual runtime behavior.
+func twoStageMidpointVisualFraction(p axisTuneProfile) float64 {
+	p = checkedAxisTune(p)
+	mx := p.Midpoint
+	if p.CustomMidpoint {
+		mx = p.MidpointX
+	}
+	dz := float64(p.Deadzone) / 100
+	full := float64(p.FullOutput) / 100
+	return math.Max(0, math.Min(1, dz+(1-dz)*full*(float64(mx)/100)))
 }
 
 // Two stage arc with C1-continuity at the midpoint. Both Hermite pieces use
 // slope-limited endpoints to stay monotonic even for extreme custom midpoints
 // and curve settings (the original simulation did not guard these extremes).
 func twoStageArc(x float64, p axisTuneProfile) float64 {
+	if math.IsNaN(x) {
+		return 0
+	}
 	mx, my := float64(p.Midpoint), float64(p.Midpoint)
 	if p.CustomMidpoint {
 		mx, my = float64(p.MidpointX), float64(p.MidpointY)
@@ -201,7 +261,10 @@ func twoStageArc(x float64, p axisTuneProfile) float64 {
 	}
 	ya, yb := left(a), right(b)
 	sl, sr := (my-ya)/h, (yb-my)/h
-	dm := 2 * sl * sr / (sl + sr)
+	dm := 0.0
+	if sl+sr > 0 {
+		dm = 2 * sl * sr / (sl + sr)
+	}
 	dl := my / mx * weightedArcDerivative(a/mx, p.Stage1Curve, axisWeight(p.Stage1Weight))
 	dr := (100 - my) / (100 - mx) * weightedArcDerivative((b-mx)/(100-mx), p.Stage2Curve, axisWeight(p.Stage2Weight))
 	// Sufficient monotone cubic Hermite constraint: normalized derivatives sum <= 3.
@@ -214,17 +277,26 @@ func twoStageArc(x float64, p axisTuneProfile) float64 {
 }
 
 func tunedValueAfterDeadzone(v float64, p axisTuneProfile) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
 	p = checkedAxisTune(p)
 	mag := math.Min(1, math.Abs(v)/(float64(p.FullOutput)/100))
 	result := weightedArc(mag, p.Curve, axisWeight(p.Weighting))
 	if p.TwoStage {
 		result = twoStageArc(mag, p)
 	}
+	if math.IsNaN(result) || math.IsInf(result, 0) {
+		return 0
+	}
 	return math.Copysign(math.Max(0, math.Min(1, result)), v)
 }
 
 // One-way input 0..1: deadzone trims near zero and rescales travel, then curves it.
 func tunedOneWay(v float64, p axisTuneProfile) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
 	p = checkedAxisTune(p)
 	v = math.Max(0, math.Min(1, v))
 	dz := float64(p.Deadzone) / 100
@@ -237,6 +309,9 @@ func tunedOneWay(v float64, p axisTuneProfile) float64 {
 
 // Centered input -1..+1: same response on each side of center.
 func tunedCentered(v float64, p axisTuneProfile) float64 {
+	if math.IsNaN(v) || math.IsInf(v, 0) {
+		return 0
+	}
 	p = checkedAxisTune(p)
 	dz := float64(p.Deadzone) / 100
 	mag := math.Min(1, math.Abs(v))

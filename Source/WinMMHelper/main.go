@@ -80,6 +80,31 @@ func writeJSON(v any) {
 	_ = json.NewEncoder(os.Stdout).Encode(v)
 }
 
+type slotCapsReply struct {
+	Slot int `json:"slot"`
+	capsReply
+}
+
+func querySlotCaps(slot int) capsReply {
+	var c joyCaps
+	r, _, _ := procJoyGetDevCapsW.Call(uintptr(slot), uintptr(unsafe.Pointer(&c)), unsafe.Sizeof(c))
+	rr := capsReply{Result: uint32(r)}
+	if uint32(r) == 0 {
+		rr.OK = true
+		rr.Name = utf16SliceToString(c.Pname[:])
+		rr.Xmin, rr.Xmax = c.Xmin, c.Xmax
+		rr.Ymin, rr.Ymax = c.Ymin, c.Ymax
+		rr.Zmin, rr.Zmax = c.Zmin, c.Zmax
+		rr.Rmin, rr.Rmax = c.Rmin, c.Rmax
+		rr.Umin, rr.Umax = c.Umin, c.Umax
+		rr.Vmin, rr.Vmax = c.Vmin, c.Vmax
+		rr.NumButtons = c.NumButtons
+		rr.Caps = c.Caps
+		rr.MaxAxes, rr.NumAxes, rr.MaxButtons = c.MaxAxes, c.NumAxes, c.MaxButtons
+	}
+	return rr
+}
+
 func main() {
 	if len(os.Args) < 2 {
 		os.Exit(2)
@@ -88,6 +113,23 @@ func main() {
 	case "count":
 		n, _, _ := procJoyGetNumDevs.Call()
 		writeJSON(countReply{Count: int(n)})
+	case "all":
+		n, _, _ := procJoyGetNumDevs.Call()
+		count := int(n)
+		if count < 0 {
+			count = 0
+		}
+		if count > 64 {
+			count = 64
+		}
+		out := make([]slotCapsReply, 0, count)
+		for i := 0; i < count; i++ {
+			rr := querySlotCaps(i)
+			if rr.OK && rr.Result == 0 {
+				out = append(out, slotCapsReply{Slot: i, capsReply: rr})
+			}
+		}
+		writeJSON(out)
 	case "caps":
 		if len(os.Args) < 3 {
 			os.Exit(2)
@@ -96,23 +138,7 @@ func main() {
 		if err != nil || slot < 0 || slot > 255 {
 			os.Exit(2)
 		}
-		var c joyCaps
-		r, _, _ := procJoyGetDevCapsW.Call(uintptr(slot), uintptr(unsafe.Pointer(&c)), unsafe.Sizeof(c))
-		rr := capsReply{Result: uint32(r)}
-		if uint32(r) == 0 {
-			rr.OK = true
-			rr.Name = utf16SliceToString(c.Pname[:])
-			rr.Xmin, rr.Xmax = c.Xmin, c.Xmax
-			rr.Ymin, rr.Ymax = c.Ymin, c.Ymax
-			rr.Zmin, rr.Zmax = c.Zmin, c.Zmax
-			rr.Rmin, rr.Rmax = c.Rmin, c.Rmax
-			rr.Umin, rr.Umax = c.Umin, c.Umax
-			rr.Vmin, rr.Vmax = c.Vmin, c.Vmax
-			rr.NumButtons = c.NumButtons
-			rr.Caps = c.Caps
-			rr.MaxAxes, rr.NumAxes, rr.MaxButtons = c.MaxAxes, c.NumAxes, c.MaxButtons
-		}
-		writeJSON(rr)
+		writeJSON(querySlotCaps(slot))
 	default:
 		os.Exit(2)
 	}

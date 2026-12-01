@@ -1,0 +1,116 @@
+name: Windows CI
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify-and-build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: Source/go.mod
+
+      - name: Validate PowerShell scripts syntax
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($f in @('Install.ps1', 'Install-Driver.ps1', 'Uninstall.ps1')) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $f), [ref]$tokens, [ref]$errors)
+            if ($errors.Count -gt 0) {
+              $errors | ForEach-Object { Write-Error "$f`: $_" }
+              exit 1
+            }
+            Write-Host "Syntax OK: $f"
+          }
+
+      - name: Run go vet
+        working-directory: Source
+        run: go vet ./...
+
+      - name: Run unit tests with race detector (amd64)
+        working-directory: Source
+        env:
+          CGO_ENABLED: 1
+        run: go test -race -count=1 -v ./...
+
+      - name: Verify 32-bit (windows/386) keyboard ABI test
+        working-directory: Source
+        env:
+          CGO_ENABLED: 0
+          GOARCH: 386
+        run: go test -count=1 -run TestKeyboardInputStructSizeAndFlags .
+
+      - name: Build reproducible Windows binaries
+        working-directory: Source
+        env:
+          CI: true
+        run: |
+          go build -trimpath -buildvcs=false -o GalacticRacerWinMMHelper.exe ./WinMMHelper
+          go build -trimpath -buildvcs=false -ldflags="-H windowsgui" -o GalacticRacerHOSAS.exe .
+
+      - name: Package installable release artifact with complete SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $stage = Join-Path $env:RUNNER_TEMP 'galactic-racer-hosas-package'
+          if (Test-Path -LiteralPath $stage) { Remove-Item -LiteralPath $stage -Recurse -Force }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          $requiredBinaries = @('Source\GalacticRacerHOSAS.exe', 'Source\GalacticRacerWinMMHelper.exe')
+          foreach ($bin in $requiredBinaries) {
+            if (-not (Test-Path -LiteralPath $bin -PathType Leaf)) {
+              throw "Required compiled binary missing: $bin"
+            }
+            Copy-Item -LiteralPath $bin -Destination $stage -Force
+          }
+
+          $requiredFiles = @(
+            'Install.cmd', 'Install.ps1', 'Install-Driver.ps1', 'Uninstall.ps1',
+            'GalacticRacerHOSAS.ico', 'LICENSE', 'THIRD_PARTY_NOTICES.txt',
+            'QUICKSTART.txt', 'README.txt', 'WINMM_COMPATIBILITY.txt', 'CHANGELOG.md'
+          )
+          foreach ($item in $requiredFiles) {
+            if (-not (Test-Path -LiteralPath $item -PathType Leaf)) {
+              throw "Required release file missing: $item"
+            }
+            Copy-Item -LiteralPath $item -Destination $stage -Force
+          }
+
+          $stagedFiles = Get-ChildItem -LiteralPath $stage -File | Sort-Object Name
+          $sums = foreach ($f in $stagedFiles) {
+            $h = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $($f.Name)"
+          }
+          $sums | Set-Content -Path (Join-Path $stage 'SHA256SUMS.txt') -Encoding UTF8
+          Get-Content (Join-Path $stage 'SHA256SUMS.txt')
+
+          # Include Corresponding Source (GPLv3) alongside the compiled binaries.
+          $stageSrc = Join-Path $stage 'Source'
+          $stageHelperSrc = Join-Path $stageSrc 'WinMMHelper'
+          New-Item -ItemType Directory -Force -Path $stageHelperSrc | Out-Null
+          Get-ChildItem -LiteralPath 'Source' -File | Where-Object {
+            $_.Extension -in '.go', '.mod', '.cmd', '.ico', '.txt'
+          } | Copy-Item -Destination $stageSrc -Force
+          Copy-Item -LiteralPath 'Source\WinMMHelper\main.go' -Destination $stageHelperSrc -Force
+
+      - name: Upload installable Windows package artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: GalacticRacerHOSAS-windows-x64
+          path: ${{ runner.temp }}/galactic-racer-hosas-package
+          if-no-files-found: error

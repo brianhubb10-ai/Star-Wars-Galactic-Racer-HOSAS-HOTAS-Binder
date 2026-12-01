@@ -2,6 +2,11 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+set "SKIP_PAUSE=0"
+if /I "%~1"=="--no-pause" set "SKIP_PAUSE=1"
+if /I "%CI%"=="true" set "SKIP_PAUSE=1"
+if "%NO_PAUSE%"=="1" set "SKIP_PAUSE=1"
+
 echo Building Galactic Racer HOSAS / HOTAS Bridge v2.2.3 official...
 
 set "GOEXE="
@@ -14,26 +19,26 @@ if not defined GOEXE (
   echo ERROR: Go could not be found.
   echo Install Go, reopen your IDE/terminal, or add Go\bin to PATH.
   echo Common location: C:\Program Files\Go\bin\go.exe
-  pause
+  if "%SKIP_PAUSE%"=="0" pause
   exit /b 1
 )
 
 echo Using Go: %GOEXE%
 echo Building WinMM compatibility helper...
-"%GOEXE%" build -o GalacticRacerWinMMHelper.exe ./WinMMHelper
+"%GOEXE%" build -trimpath -buildvcs=false -o GalacticRacerWinMMHelper.exe ./WinMMHelper
 if errorlevel 1 (
   echo.
   echo WinMM helper build failed. Fix the Go errors above and try again.
-  pause
+  if "%SKIP_PAUSE%"=="0" pause
   exit /b 1
 )
 
 echo Building main application...
-"%GOEXE%" build -ldflags="-H windowsgui" -o GalacticRacerHOSAS.exe .
+"%GOEXE%" build -trimpath -buildvcs=false -ldflags="-H windowsgui" -o GalacticRacerHOSAS.exe .
 if errorlevel 1 (
   echo.
   echo Main application build failed. Fix the Go errors above and try again.
-  pause
+  if "%SKIP_PAUSE%"=="0" pause
   exit /b 1
 )
 
@@ -58,4 +63,4 @@ echo.
 echo Build complete:
 echo   %CD%\GalacticRacerHOSAS.exe
 echo   %CD%\GalacticRacerWinMMHelper.exe
-pause
+if "%SKIP_PAUSE%"=="0" pause

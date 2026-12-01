@@ -21,7 +21,7 @@ func TestWalkingModeUIAndLifecycleSource(t *testing.T) {
 		`a.startLearn("WALKMODE", "Walking Mode toggle")`,
 		`a.clearBinding("WALKMODE", "Walking Mode toggle")`,
 		`samePhysicalBinding(b, walkingBind)`,
-		`walkingButtonWasPressed = buttonPressed`,
+		`s.walkingButtonWasDown = buttonPressed`,
 		`a.walkingActive.Store(false)`,
 		`walkOutput = calculateWalkingOutput(controlMode, in)`,
 		`rep.ThumbLY = floatToStick(walkOutput.LY)`,

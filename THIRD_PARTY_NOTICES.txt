@@ -6,7 +6,7 @@ This file contains notices and license terms for third-party software used by
 or distributed with this project. These licenses apply only to their
 respective third-party components. The Galactic Racer HOSAS/HOTAS Bridge
 project itself is licensed separately under the GNU General Public License
-version 3 (GPLv3), as stated in LICENSE.txt.
+version 3 (GPLv3), as stated in LICENSE.
 
 ===============================================================================
 1. ViGEmClient
